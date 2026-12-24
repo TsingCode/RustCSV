@@ -21,7 +21,7 @@
 | Windows 10 / 11 | `RustCSV-x.y.z-windows-x64.exe` | 单文件，双击即可运行 |
 | macOS 10.15+（Apple 芯片与 Intel 通用） | `RustCSV-x.y.z-macos-universal.dmg` | 打开后把 RustCSV 拖进「应用程序」 |
 
-首次打开：Windows 若提示「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」；macOS 若提示「无法验证开发者」，在「应用程序」里右键 RustCSV →「打开」→ 再点「打开」。
+首次打开：Windows 若提示「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」；macOS 若提示「无法打开 RustCSV.app，因为 Apple 无法检查其是否包含恶意软件」，点「好」，然后打开「系统设置 → 隐私与安全性」，滚到最下面点 RustCSV 旁边的「仍要打开」并输入开机密码；或在「终端」执行 `xattr -dr com.apple.quarantine /Applications/RustCSV.app`。只需操作一次。
 
 ## 与常见软件的对比
 
@@ -135,7 +135,12 @@ ARCHS=native bash scripts/bundle_macos.sh                # 只编本机芯片，
 
 macOS 上的差异：标题栏左侧是系统红黄绿按钮；快捷键用 `⌘`（⌘O / ⌘S / ⌘F / ⌘Z / ⌘C / ⌘V / ⌘A / ⌘←→ / ⌘Enter 应用面板编辑）；顶部菜单栏有「RustCSV / 文件 / 编辑」，⌘Q 退出；可在 Finder 里右键 CSV →「打开方式」→ RustCSV，或拖到 Dock 图标打开；界面字体为苹方。
 
-**首次打开提示「无法验证开发者」**：程序只有临时签名（没有付费的 Apple 开发者证书）。在「应用程序」里右键 RustCSV →「打开」→ 再点「打开」即可，之后正常双击；或执行 `xattr -dr com.apple.quarantine /Applications/RustCSV.app`。若要彻底消除提示，需要 Apple 开发者账号（99 美元/年）做签名和公证，脚本支持 `SIGN_IDENTITY="Developer ID Application: …"`。
+**首次打开被拦截（「Apple 无法检查其是否包含恶意软件」/「无法验证开发者」）**：程序只有临时签名，没有经过 Apple 公证（需要付费开发者账号）。解决办法任选其一，只需做一次：
+
+1. 点「好」关掉提示 → 打开「系统设置 → 隐私与安全性」→ 滚到最下面「安全性」处，点 RustCSV 旁边的「仍要打开」→ 输入开机密码 → 在再次弹出的提示里点「仍要打开」。（macOS 15 Sequoia 起，右键「打开」已不能跳过这个提示，只能用这种方式。）
+2. 打开「终端」，执行 `xattr -dr com.apple.quarantine /Applications/RustCSV.app`，然后正常双击。
+
+若要彻底消除提示，需要 Apple 开发者账号（99 美元/年）做签名和公证，脚本支持 `SIGN_IDENTITY="Developer ID Application: …"`。
 
 ## 代码结构
 

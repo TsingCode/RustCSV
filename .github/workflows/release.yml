@@ -86,4 +86,4 @@ jobs:
 
             **首次打开提示：**
             - Windows 若出现「Windows 已保护你的电脑」，点「更多信息」→「仍要运行」。
-            - macOS 若提示「无法验证开发者」，在「应用程序」里右键 RustCSV →「打开」→ 再点「打开」；之后即可正常双击。
+            - macOS 若提示「Apple 无法检查其是否包含恶意软件」：点「好」→ 打开「系统设置 → 隐私与安全性」→ 滚到最下面点 RustCSV 旁的「仍要打开」并输入密码；或在「终端」执行 `xattr -dr com.apple.quarantine /Applications/RustCSV.app`。只需一次。
