@@ -1,0 +1,1954 @@
+//! CSV 数据模型。
+//!
+//! 磁盘文件不再整份载入内存：用 mmap 映射文件，只为每一行记录一个 4 字节的相对偏移
+//! （按块存放，块内 u32 + 块基址 u64），单元格在显示 / 搜索 / 排序时才按需从映射区解析。
+//! 一个 5GB、50 万行的文件常驻内存只有约 2MB 的行索引；文件页由操作系统按需换入换出。
+//!
+//! 编辑写入一个很小的覆盖层（edits），保存时未修改的字节直接从映射区整段拷贝，
+//! 因而保留原编码 / 换行符，几十 GB 的文件也只需顺序写一遍。
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering as AtOrd};
+use std::sync::Arc;
+
+/// 单元格覆盖层：原始行号 → (列号 → 新值)。
+pub type Edits = BTreeMap<u32, BTreeMap<u32, String>>;
+
+// ============================================================
+// 行索引
+// ============================================================
+
+/// 一块连续字节（约 64MB）内所有记录的起始偏移。
+pub struct IndexChunk {
+    /// 块在文件中的起止字节
+    pub base: u64,
+    pub end: u64,
+    /// 每条记录相对 base 的起点；块不超过 4GB，u32 足够。Arc 便于保存后复用。
+    pub rel: Arc<Vec<u32>>,
+    /// 块内最多的字段数
+    pub max_fields: usize,
+}
+
+impl IndexChunk {
+    pub fn len(&self) -> usize {
+        self.rel.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rel.is_empty()
+    }
+
+    /// 第 i 条记录的字节范围（含行尾换行，以及紧随其后的空行）。
+    fn span(&self, i: usize) -> (usize, usize) {
+        let s = self.base as usize + self.rel[i] as usize;
+        let e = match self.rel.get(i + 1) {
+            Some(r) => self.base as usize + *r as usize,
+            None => self.end as usize,
+        };
+        (s, e)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct RowIndex {
+    pub chunks: Vec<Arc<IndexChunk>>,
+    /// starts[k]：第 k 块之前的总行数
+    starts: Vec<usize>,
+    total: usize,
+}
+
+impl RowIndex {
+    pub fn push(&mut self, chunk: Arc<IndexChunk>) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.starts.push(self.total);
+        self.total += chunk.len();
+        self.chunks.push(chunk);
+    }
+
+    pub fn len(&self) -> usize {
+        self.total
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+
+    fn locate(&self, row: usize) -> Option<(usize, usize)> {
+        if row >= self.total {
+            return None;
+        }
+        let k = self.starts.partition_point(|&s| s <= row) - 1;
+        Some((k, row - self.starts[k]))
+    }
+
+    pub fn span(&self, row: usize) -> Option<(usize, usize)> {
+        let (k, i) = self.locate(row)?;
+        Some(self.chunks[k].span(i))
+    }
+
+    /// 每块对应的行号范围（用于并行扫描）。
+    fn row_ranges(&self) -> Vec<(usize, usize)> {
+        self.chunks.iter().zip(&self.starts).map(|(c, &s)| (s, s + c.len())).collect()
+    }
+
+    /// 索引本身占用的堆内存（字节）。
+    pub fn heap_bytes(&self) -> usize {
+        self.chunks.iter().map(|c| c.rel.capacity() * 4 + 64).sum::<usize>() + self.starts.capacity() * 8
+    }
+}
+
+/// 把映射区某段移出本进程的工作集：页面回到系统文件缓存，内存紧张时可直接回收，
+/// 再次访问时从缓存（或磁盘）换回。用于整表扫描（建索引 / 搜索 / 排序 / 保存）之后，
+/// 避免扫过的几 GB 文件页都算在本进程头上。
+pub fn release(map: &memmap2::Mmap, start: usize, end: usize) {
+    let end = end.min(map.len());
+    if start >= end {
+        return;
+    }
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn VirtualUnlock(addr: *const core::ffi::c_void, size: usize) -> i32;
+        }
+        // 对未锁定的页调用 VirtualUnlock 会将其移出工作集（MSDN 记载的行为），返回值可忽略
+        VirtualUnlock(map.as_ptr().add(start) as *const _, end - start);
+    }
+    #[cfg(unix)]
+    unsafe {
+        let _ = map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, start, end - start);
+    }
+}
+
+/// 数据来源：磁盘文件走内存映射；内置示例数据直接放内存。
+#[derive(Clone)]
+pub enum Source {
+    Mem(Arc<Vec<Vec<String>>>),
+    Map { map: Arc<memmap2::Mmap>, index: RowIndex },
+}
+
+// ============================================================
+// CsvData
+// ============================================================
+
+/// 一整个 CSV 表。Arc 共享给 UI 线程与后台任务；克隆只复制索引块的 Arc 与覆盖层。
+#[derive(Clone)]
+pub struct CsvData {
+    pub path: Option<PathBuf>,
+    pub name: String,
+    pub headers: Vec<String>,
+    pub source: Source,
+    pub edits: Edits,
+    pub file_len: u64,
+    pub parse_ms: u128,
+    pub delimiter: char,
+    pub encoding: &'static str,
+    /// 按列估算的像素宽度（后台线程算好，UI 不再阻塞）。
+    pub col_widths: Vec<f32>,
+    pub n_cols: usize,
+}
+
+impl CsvData {
+    /// 内存数据（示例数据 / 测试）。
+    pub fn from_rows(path: Option<PathBuf>, name: String, headers: Vec<String>, rows: Vec<Vec<String>>) -> Self {
+        let max_cells = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        let n_cols = headers.len().max(max_cells).max(1);
+        let col_widths = measure_columns(&headers, &rows);
+        let est = rows.iter().map(|r| r.iter().map(|c| c.len() as u64 + 1).sum::<u64>()).sum();
+        Self {
+            path,
+            name,
+            headers,
+            source: Source::Mem(Arc::new(rows)),
+            edits: Edits::new(),
+            file_len: est,
+            parse_ms: 0,
+            delimiter: ',',
+            encoding: "UTF-8",
+            col_widths,
+            n_cols,
+        }
+    }
+
+    /// 打开失败时显示错误信息的占位表。
+    pub fn message(name: &str, msg: String) -> Self {
+        let mut d = Self::from_rows(None, name.to_string(), vec![msg], Vec::new());
+        d.col_widths = vec![400.0];
+        d
+    }
+
+    pub fn n_cols(&self) -> usize {
+        self.n_cols
+    }
+
+    pub fn n_rows(&self) -> usize {
+        match &self.source {
+            Source::Mem(rows) => rows.len(),
+            Source::Map { index, .. } => index.len(),
+        }
+    }
+
+    pub fn is_mapped(&self) -> bool {
+        matches!(self.source, Source::Map { .. })
+    }
+
+    /// 常驻内存估算：行索引 + 覆盖层（映射的文件页不计入，由系统按需管理）。
+    pub fn resident_bytes(&self) -> usize {
+        let edits: usize = self.edits.values().flat_map(|m| m.values()).map(|v| v.len() + 48).sum();
+        match &self.source {
+            Source::Mem(rows) => rows.iter().flatten().map(|c| c.len() + 24).sum::<usize>() + edits,
+            Source::Map { index, .. } => index.heap_bytes() + edits,
+        }
+    }
+
+    fn gb(&self) -> bool {
+        self.encoding != "UTF-8"
+    }
+
+    /// 映射区中某行的原始字节。
+    pub fn row_bytes(&self, raw: usize) -> Option<&[u8]> {
+        match &self.source {
+            Source::Map { map, index } => index.span(raw).map(|(s, e)| &map[s..e]),
+            Source::Mem(_) => None,
+        }
+    }
+
+    /// 文件中的原始值（不含覆盖层）。
+    pub fn base_row(&self, raw: usize) -> Vec<String> {
+        match &self.source {
+            Source::Mem(rows) => rows.get(raw).cloned().unwrap_or_default(),
+            Source::Map { .. } => match self.row_bytes(raw) {
+                Some(b) => parse_row(b, self.delimiter as u8, self.gb()),
+                None => Vec::new(),
+            },
+        }
+    }
+
+    /// 当前值（应用覆盖层）。
+    pub fn row(&self, raw: usize) -> Vec<String> {
+        let mut row = self.base_row(raw);
+        if let Some(e) = self.edits.get(&(raw as u32)) {
+            for (&c, v) in e {
+                let c = c as usize;
+                if row.len() <= c {
+                    row.resize(c + 1, String::new());
+                }
+                row[c] = v.clone();
+            }
+        }
+        row
+    }
+
+    /// 内存数据且无修改时借用，避免克隆。
+    fn fields(&self, raw: usize) -> Cow<'_, [String]> {
+        if let Source::Mem(rows) = &self.source {
+            if !self.edits.contains_key(&(raw as u32)) {
+                return Cow::Borrowed(rows.get(raw).map(|r| r.as_slice()).unwrap_or(&[]));
+            }
+        }
+        Cow::Owned(self.row(raw))
+    }
+
+    pub fn cell(&self, raw: usize, col: usize) -> String {
+        if let Some(v) = self.edits.get(&(raw as u32)).and_then(|e| e.get(&(col as u32))) {
+            return v.clone();
+        }
+        match &self.source {
+            Source::Mem(rows) => rows.get(raw).and_then(|r| r.get(col)).cloned().unwrap_or_default(),
+            Source::Map { .. } => {
+                let Some(b) = self.row_bytes(raw) else {
+                    return String::new();
+                };
+                if self.gb() {
+                    parse_row(b, self.delimiter as u8, true).into_iter().nth(col).unwrap_or_default()
+                } else {
+                    nth_field(b, self.delimiter as u8, col).unwrap_or_default()
+                }
+            }
+        }
+    }
+
+    /// 写入覆盖层；与文件原值相同则移除该项。
+    pub fn set_edit(&mut self, raw: usize, col: usize, value: String) {
+        let base = match &self.source {
+            Source::Mem(rows) => rows.get(raw).and_then(|r| r.get(col)).cloned().unwrap_or_default(),
+            Source::Map { .. } => self.base_row(raw).into_iter().nth(col).unwrap_or_default(),
+        };
+        let key = raw as u32;
+        if value == base {
+            if let Some(e) = self.edits.get_mut(&key) {
+                e.remove(&(col as u32));
+                if e.is_empty() {
+                    self.edits.remove(&key);
+                }
+            }
+        } else {
+            self.edits.entry(key).or_default().insert(col as u32, value);
+        }
+    }
+
+    /// 流式加载：追加一块行索引。
+    pub fn push_chunk(&mut self, chunk: Arc<IndexChunk>, n_cols: usize) {
+        if let Source::Map { index, .. } = &mut self.source {
+            index.push(chunk);
+        }
+        self.n_cols = self.n_cols.max(n_cols);
+    }
+
+    /// 第 k 块扫描完后释放其文件页。
+    fn release_chunk(&self, k: usize) {
+        if let Source::Map { map, index } = &self.source {
+            if let Some(c) = index.chunks.get(k) {
+                release(map, c.base as usize, c.end as usize);
+            }
+        }
+    }
+
+    pub fn release_all(&self) {
+        if let Source::Map { map, .. } = &self.source {
+            release(map, 0, map.len());
+        }
+    }
+
+    /// 并行扫描时的行号分块。
+    fn row_ranges(&self) -> Vec<(usize, usize)> {
+        match &self.source {
+            Source::Map { index, .. } => index.row_ranges(),
+            Source::Mem(rows) => {
+                const B: usize = 1 << 15;
+                (0..rows.len()).step_by(B).map(|s| (s, (s + B).min(rows.len()))).collect()
+            }
+        }
+    }
+}
+
+// ============================================================
+// 字段解析（不依赖 csv::Reader，单行零拷贝扫描）
+// ============================================================
+
+/// 去掉行尾的 \r / \n（以及记录后紧跟的空行）。
+fn trim_eol(b: &[u8]) -> &[u8] {
+    let mut end = b.len();
+    while end > 0 && (b[end - 1] == b'\n' || b[end - 1] == b'\r') {
+        end -= 1;
+    }
+    &b[..end]
+}
+
+/// 逐个字段回调 (列号, 原始字节, 是否带引号)。回调返回 false 时停止。
+fn for_each_field(b: &[u8], delim: u8, mut f: impl FnMut(usize, &[u8], bool) -> bool) {
+    let b = trim_eol(b);
+    if b.is_empty() {
+        return;
+    }
+    let mut i = 0usize;
+    let mut col = 0usize;
+    loop {
+        let quoted = i < b.len() && b[i] == b'"';
+        let (field, next) = if quoted {
+            // 找闭合引号（"" 是转义），再找其后的分隔符
+            let mut j = i + 1;
+            loop {
+                match memchr::memchr(b'"', &b[j..]) {
+                    Some(q) if j + q + 1 < b.len() && b[j + q + 1] == b'"' => j += q + 2,
+                    Some(q) => {
+                        j += q + 1;
+                        break;
+                    }
+                    None => {
+                        j = b.len();
+                        break;
+                    }
+                }
+            }
+            match memchr::memchr(delim, &b[j..]) {
+                Some(d) => (&b[i + 1..j + d], Some(j + d + 1)),
+                None => (&b[i + 1..], None),
+            }
+        } else {
+            match memchr::memchr(delim, &b[i..]) {
+                Some(d) => (&b[i..i + d], Some(i + d + 1)),
+                None => (&b[i..], None),
+            }
+        };
+        if !f(col, field, quoted) {
+            return;
+        }
+        match next {
+            Some(n) => {
+                i = n;
+                col += 1;
+            }
+            None => return,
+        }
+    }
+}
+
+fn bytes_to_string(b: &[u8]) -> String {
+    match std::str::from_utf8(b) {
+        Ok(s) => s.to_string(),
+        Err(_) => String::from_utf8_lossy(b).into_owned(),
+    }
+}
+
+/// 把字段原始字节还原成文本：带引号时去掉闭合引号、"" → "。
+fn materialize(raw: &[u8], quoted: bool) -> String {
+    if !quoted {
+        return bytes_to_string(raw);
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        match memchr::memchr(b'"', &raw[i..]) {
+            Some(q) => {
+                out.extend_from_slice(&raw[i..i + q]);
+                let qp = i + q;
+                if qp + 1 < raw.len() && raw[qp + 1] == b'"' {
+                    out.push(b'"');
+                    i = qp + 2;
+                } else {
+                    // 闭合引号：其后到分隔符之间的字符原样保留
+                    out.extend_from_slice(&raw[qp + 1..]);
+                    break;
+                }
+            }
+            None => {
+                out.extend_from_slice(&raw[i..]);
+                break;
+            }
+        }
+    }
+    bytes_to_string(&out)
+}
+
+pub fn split_fields(b: &[u8], delim: u8) -> Vec<String> {
+    let mut out = Vec::new();
+    for_each_field(b, delim, |_, raw, q| {
+        out.push(materialize(raw, q));
+        true
+    });
+    out
+}
+
+fn nth_field(b: &[u8], delim: u8, col: usize) -> Option<String> {
+    let mut out = None;
+    for_each_field(b, delim, |c, raw, q| {
+        if c == col {
+            out = Some(materialize(raw, q));
+            false
+        } else {
+            true
+        }
+    });
+    out
+}
+
+fn decode_gb(b: &[u8]) -> Cow<'_, str> {
+    encoding_rs::GB18030.decode_without_bom_handling(b).0
+}
+
+/// 解析一行。GB18030 先整行解码再切分（其双字节尾字节可能与 | 等分隔符相同）。
+fn parse_row(b: &[u8], delim: u8, gb: bool) -> Vec<String> {
+    if gb {
+        split_fields(decode_gb(b).as_bytes(), delim)
+    } else {
+        split_fields(b, delim)
+    }
+}
+
+// ============================================================
+// 加载：mmap + 并行建行索引
+// ============================================================
+
+/// 流式加载的一批数据或状态。
+pub enum LoadEvent {
+    /// 已解析表头 / 编码 / 分隔符，可以立即建标签页（此时还没有行）。
+    Meta(Arc<CsvData>),
+    /// 新的一块行索引 + 最新列宽估算 + 最大列数 + 已扫描字节数。
+    Rows { chunk: Arc<IndexChunk>, widths: Vec<f32>, n_cols: usize, bytes_done: u64 },
+    /// 全部完成，附带总耗时（毫秒）。
+    Done { parse_ms: u128 },
+    Failed(String),
+}
+
+fn is_blank(b: &[u8]) -> bool {
+    b.iter().all(|&c| c == b'\r')
+}
+
+/// 扫描一块字节，记录每条记录（引号外换行分隔）的起点，同时统计字段数。
+fn scan_chunk(all: &[u8], start: usize, end: usize, delim: u8) -> Result<IndexChunk, String> {
+    let body = &all[start..end];
+    if body.len() > u32::MAX as usize {
+        return Err("存在超过 4GB 的单条记录，无法建立索引".into());
+    }
+    let mut rel: Vec<u32> = Vec::with_capacity(body.len() / 96 + 16);
+    let (mut in_q, mut row_start, mut fields, mut max_fields) = (false, 0usize, 1usize, 0usize);
+    for p in memchr::memchr3_iter(b'"', b'\n', delim, body) {
+        let c = body[p];
+        if c == b'"' {
+            in_q = !in_q;
+        } else if in_q {
+            continue;
+        } else if c == b'\n' {
+            if !is_blank(&body[row_start..p]) {
+                rel.push(row_start as u32);
+                max_fields = max_fields.max(fields);
+            }
+            row_start = p + 1;
+            fields = 1;
+        } else {
+            fields += 1;
+        }
+    }
+    if row_start < body.len() && !is_blank(&body[row_start..]) {
+        rel.push(row_start as u32);
+        max_fields = max_fields.max(fields);
+    }
+    rel.shrink_to_fit();
+    Ok(IndexChunk { base: start as u64, end: end as u64, rel: Arc::new(rel), max_fields })
+}
+
+/// 从 from 开始找到第一条记录的结束位置（引号外换行之后）。
+fn record_end(all: &[u8], from: usize) -> usize {
+    let mut in_q = false;
+    for p in memchr::memchr2_iter(b'"', b'\n', &all[from..]) {
+        if all[from + p] == b'"' {
+            in_q = !in_q;
+        } else if !in_q {
+            return from + p + 1;
+        }
+    }
+    all.len()
+}
+
+/// 块大小：首块小（首屏尽快出现），其余约 64MB。
+const FIRST_CHUNK: usize = 4 << 20;
+const CHUNK: usize = 64 << 20;
+
+/// 在后台线程加载 CSV：先发 Meta，再按文件顺序逐块发 Rows，最后 Done。
+pub fn stream_csv(path: PathBuf, tx: async_channel::Sender<LoadEvent>) {
+    stream_with(&path, &tx, FIRST_CHUNK, CHUNK);
+}
+
+fn stream_with(path: &Path, tx: &async_channel::Sender<LoadEvent>, first: usize, per: usize) {
+    let t0 = std::time::Instant::now();
+    let send = |ev: LoadEvent| {
+        let _ = tx.send_blocking(ev);
+    };
+    let fail = |msg: String| {
+        let _ = tx.send_blocking(LoadEvent::Failed(msg));
+    };
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return fail(format!("{e:#}")),
+    };
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if file_len == 0 {
+        return fail("文件为空".into());
+    }
+    let map = match unsafe { memmap2::Mmap::map(&file) } {
+        Ok(m) => Arc::new(m),
+        Err(e) => return fail(format!("无法映射文件：{e:#}")),
+    };
+    drop(file);
+    let all: &[u8] = &map;
+    let bom = if all.starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
+    let encoding = detect_encoding(&all[bom..]);
+    let gb = encoding != "UTF-8";
+    let sample = &all[bom..all.len().min(bom + 65536)];
+    let delimiter = if gb {
+        sniff_delimiter(&decode_gb(sample))
+    } else {
+        sniff_delimiter(&String::from_utf8_lossy(sample))
+    };
+    let delim = delimiter as u8;
+
+    // 表头：跳过开头空行
+    let mut hstart = bom;
+    while hstart < all.len() && (all[hstart] == b'\n' || all[hstart] == b'\r') {
+        hstart += 1;
+    }
+    if hstart >= all.len() {
+        return fail("文件为空".into());
+    }
+    let hend = record_end(all, hstart);
+    let mut headers = parse_row(&all[hstart..hend], delim, gb);
+    let mut body_start = hend;
+    // 只有一行：它是唯一的数据行，表头用占位列名
+    if !all[hend..].iter().any(|&c| c != b'\r' && c != b'\n') {
+        headers = (1..=headers.len().max(1)).map(|i| format!("列{i}")).collect();
+        body_start = hstart;
+    }
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "未命名.csv".into());
+    let mut widths = measure_columns(&headers, &[]);
+    let meta = CsvData {
+        path: Some(path.to_path_buf()),
+        name,
+        n_cols: headers.len().max(1),
+        headers: headers.clone(),
+        source: Source::Map { map: map.clone(), index: RowIndex::default() },
+        edits: Edits::new(),
+        file_len,
+        parse_ms: 0,
+        delimiter,
+        encoding,
+        col_widths: widths.clone(),
+    };
+    send(LoadEvent::Meta(Arc::new(meta)));
+
+    let body = &all[body_start..];
+    let cuts = split_record_bounds(body, first, per, &|s, e| release(&map, body_start + s, body_start + e));
+    let n_chunks = cuts.len() - 1;
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 24).min(n_chunks);
+    let next = AtomicUsize::new(0);
+    let map_ref: &memmap2::Mmap = &map;
+    let (rtx, rrx) = async_channel::unbounded::<(usize, Result<IndexChunk, String>)>();
+    let mut n_cols = headers.len().max(1);
+    let ok = std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let rtx = rtx.clone();
+            let next = &next;
+            let cuts = &cuts;
+            scope.spawn(move || loop {
+                let ci = next.fetch_add(1, AtOrd::Relaxed);
+                if ci >= n_chunks {
+                    break;
+                }
+                let (s, e) = (body_start + cuts[ci], body_start + cuts[ci + 1]);
+                let res = scan_chunk(all, s, e, delim);
+                release(map_ref, s, e);
+                if rtx.send_blocking((ci, res)).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(rtx);
+        // 各块并行扫描、乱序完成：按块号缓存，再按文件顺序推给界面。
+        let mut pending: std::collections::HashMap<usize, IndexChunk> = Default::default();
+        let mut want = 0usize;
+        while want < n_chunks {
+            let Ok((ci, res)) = rrx.recv_blocking() else {
+                break;
+            };
+            match res {
+                Ok(c) => {
+                    pending.insert(ci, c);
+                }
+                Err(e) => {
+                    next.store(n_chunks, AtOrd::Relaxed);
+                    fail(e);
+                    return false;
+                }
+            }
+            while let Some(chunk) = pending.remove(&want) {
+                n_cols = n_cols.max(chunk.max_fields);
+                // 抽样估算列宽：每块最多解析 64 行
+                let step = (chunk.len() / 64).max(1);
+                let sample: Vec<Vec<String>> = (0..chunk.len())
+                    .step_by(step)
+                    .map(|i| {
+                        let (s, e) = chunk.span(i);
+                        parse_row(&all[s..e], delim, gb)
+                    })
+                    .collect();
+                push_widths(&mut widths, n_cols, &sample);
+                let bytes_done = chunk.end;
+                send(LoadEvent::Rows { chunk: Arc::new(chunk), widths: widths.clone(), n_cols, bytes_done });
+                want += 1;
+            }
+        }
+        true
+    });
+    if ok {
+        send(LoadEvent::Done { parse_ms: t0.elapsed().as_millis() });
+    }
+}
+
+/// 把字节切块：首块约 first 字节，其余约 per 字节；切点对齐到“引号外（引号计数为偶）的换行之后”。
+/// 返回含 0 与 len 的边界数组。
+fn split_record_bounds(body: &[u8], first: usize, per: usize, done: &(dyn Fn(usize, usize) + Sync)) -> Vec<usize> {
+    let len = body.len();
+    if len < 2 {
+        return vec![0, len];
+    }
+    const BLK: usize = 1 << 20;
+    let nblk = len.div_ceil(BLK);
+    // 每 1MB 统计引号数量（多线程并行），再求前缀和。
+    let mut counts = vec![0u32; nblk];
+    let threads = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4).clamp(1, 16);
+    let chunk_n = nblk.div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (ti, chunk) in counts.chunks_mut(chunk_n).enumerate() {
+            scope.spawn(move || {
+                for (j, c) in chunk.iter_mut().enumerate() {
+                    let bi = ti * chunk_n + j;
+                    let s = bi * BLK;
+                    let e = ((bi + 1) * BLK).min(len);
+                    *c = memchr::memchr_iter(b'"', &body[s..e]).count() as u32;
+                }
+                let lo = ti * chunk_n * BLK;
+                done(lo.min(len), ((ti * chunk_n + chunk.len()) * BLK).min(len));
+            });
+        }
+    });
+    let mut prefix = vec![0u64; nblk + 1];
+    for i in 0..nblk {
+        prefix[i + 1] = prefix[i] + counts[i] as u64;
+    }
+    let mut targets = Vec::new();
+    let mut t = first.max(1);
+    while t < len {
+        targets.push(t);
+        t += per.max(1);
+    }
+    let mut cuts = vec![0usize];
+    for target in targets {
+        if target <= *cuts.last().unwrap() {
+            continue;
+        }
+        let bi = (target / BLK).min(nblk - 1);
+        let blk_start = bi * BLK;
+        let mut pos = target.max(blk_start);
+        let mut quotes = prefix[bi] + memchr::memchr_iter(b'"', &body[blk_start..pos]).count() as u64;
+        while pos < len {
+            let Some(i) = memchr::memchr2(b'"', b'\n', &body[pos..]) else {
+                pos = len;
+                break;
+            };
+            let p = pos + i;
+            pos = p + 1;
+            if body[p] == b'"' {
+                quotes += 1;
+            } else if quotes.is_multiple_of(2) {
+                break;
+            }
+        }
+        if pos > *cuts.last().unwrap() && pos < len {
+            cuts.push(pos);
+        }
+    }
+    cuts.push(len);
+    cuts
+}
+
+/// 同步加载整份文件（测试 / 工具用）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn load_blocking(path: &Path) -> anyhow::Result<CsvData> {
+    load_blocking_with(path, FIRST_CHUNK, CHUNK)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn load_blocking_with(path: &Path, first: usize, per: usize) -> anyhow::Result<CsvData> {
+    let (tx, rx) = async_channel::unbounded();
+    stream_with(path, &tx, first, per);
+    drop(tx);
+    let mut data: Option<CsvData> = None;
+    while let Ok(ev) = rx.recv_blocking() {
+        match ev {
+            LoadEvent::Meta(m) => data = Some((*m).clone()),
+            LoadEvent::Rows { chunk, widths, n_cols, .. } => {
+                let d = data.as_mut().unwrap();
+                d.push_chunk(chunk, n_cols);
+                d.col_widths = widths;
+            }
+            LoadEvent::Done { parse_ms } => {
+                if let Some(d) = data.as_mut() {
+                    d.parse_ms = parse_ms;
+                }
+            }
+            LoadEvent::Failed(e) => anyhow::bail!(e),
+        }
+    }
+    data.ok_or_else(|| anyhow::anyhow!("没有数据"))
+}
+
+fn push_widths(widths: &mut Vec<f32>, n_cols: usize, rows: &[Vec<String>]) {
+    if widths.len() < n_cols {
+        widths.resize(n_cols, 110.0);
+    }
+    for row in rows {
+        for (c, cell) in row.iter().enumerate().take(widths.len()) {
+            let w = text_px(cell) + 34.0;
+            if w > widths[c] {
+                widths[c] = w;
+            }
+        }
+    }
+    for w in widths.iter_mut() {
+        *w = w.clamp(110.0, 420.0);
+    }
+}
+
+/// 抽样最多 600 行估算列宽。CJK 字符按两倍宽度算。
+pub fn measure_columns(headers: &[String], rows: &[Vec<String>]) -> Vec<f32> {
+    let n_cols = headers.len().max(1);
+    let mut widths = vec![110.0f32; n_cols];
+    for (c, h) in headers.iter().enumerate() {
+        let w = text_px(h) + 34.0;
+        if w > widths[c] {
+            widths[c] = w;
+        }
+    }
+    let n = rows.len();
+    let step = (n / 600).max(1);
+    let mut i = 0;
+    while i < n {
+        for (c, cell) in rows[i].iter().enumerate().take(n_cols) {
+            let w = text_px(cell) + 34.0;
+            if w > widths[c] {
+                widths[c] = w;
+            }
+        }
+        i += step;
+    }
+    for w in widths.iter_mut() {
+        *w = w.clamp(110.0, 420.0);
+    }
+    widths
+}
+
+fn text_px(s: &str) -> f32 {
+    let w: usize = s
+        .chars()
+        .take(80)
+        .map(|ch| if (ch as u32) > 0x2E7F { 2 } else { 1 })
+        .sum();
+    w as f32 * 8.0
+}
+
+/// 探测编码：前 64KB 若是合法 UTF-8 则按 UTF-8，否则回退 GB18030。
+fn detect_encoding(bytes: &[u8]) -> &'static str {
+    let sample_len = bytes.len().min(65536);
+    let mut end = sample_len;
+    // 避免截断在多字节字符中间
+    while end > 0 && end < bytes.len() && (bytes[end] & 0xC0) == 0x80 {
+        end -= 1;
+    }
+    match std::str::from_utf8(&bytes[..end]) {
+        Ok(_) => "UTF-8",
+        Err(_) => "GB18030",
+    }
+}
+
+
+
+/// 从首行（引号外）猜分隔符，候选：逗号、制表符、分号、竖线。
+fn sniff_delimiter(text: &str) -> char {
+    let first_line = text.lines().next().unwrap_or("");
+    let mut best = ',';
+    let mut best_count = 0usize;
+    for cand in [',', '\t', ';', '|'] {
+        let mut count = 0usize;
+        let mut in_quotes = false;
+        for ch in first_line.chars() {
+            if ch == '"' {
+                in_quotes = !in_quotes;
+            } else if ch == cand && !in_quotes {
+                count += 1;
+            }
+        }
+        if count > best_count {
+            best_count = count;
+            best = cand;
+        }
+    }
+    best
+}
+
+/// 示例数据：客服会话记录（与设计稿一致），用于 `--demo`。
+pub fn demo_data() -> Arc<CsvData> {
+    let t0 = std::time::Instant::now();
+    const QA: [(&str, &str); 22] = [
+        ("如何修改绑定手机号？", "您好，请前往「账号设置」中修改绑定手机号。"),
+        ("订单一直显示待发货", "已为您查询到订单，预计今天下午发出。"),
+        ("申请退款", "请在订单详情页点击「申请退款」并填写原因。"),
+        ("会员权益有哪些？", "会员可享受专属折扣、免运费及优先客服等权益。"),
+        ("优惠券无法使用", "请确认优惠券是否在有效期内，并满足使用门槛。"),
+        ("怎么查看物流信息", "您可以在「我的订单」页面查看实时物流信息。"),
+        ("忘记登录密码了", "请点击登录页面的「忘记密码」进行重置。"),
+        ("可以开发票吗？", "可以的，请提供您的发票抬头及纳税人识别号。"),
+        ("商品有质量问题", "非常抱歉给您带来不便，请上传商品问题照片。"),
+        ("如何取消自动续费", "请进入会员中心，点击续费管理即可关闭。"),
+        ("积分兑换规则", "每 100 积分可抵扣 1 元，详情请查看积分商城。"),
+        ("修改收货地址", "请提供新的收货地址，我们将为您核实。"),
+        ("账户余额可以提现吗？", "您好，目前账户余额仅支持平台内消费。"),
+        ("支付成功但订单未更新", "请稍等片刻并刷新订单页面，如仍有问题请联系我们。"),
+        ("如何联系客服", "您可以通过在线客服或拨打服务热线联系我们。"),
+        ("退货运费谁承担？", "因商品质量问题产生的退货运费由商家承担。"),
+        ("如何兑换礼品卡", "请进入个人中心，选择礼品卡并输入兑换码。"),
+        ("登录提示账号异常", "为了您的账号安全，请先完成身份验证。"),
+        ("想要补发商品", "请提供您的订单号和缺失的商品名称。"),
+        ("什么时候恢复库存？", "该商品预计下周补货，您可以设置到货提醒。"),
+        ("支持哪些支付方式", "目前支持微信支付、支付宝以及银行卡支付。"),
+        ("会员到期时间查询", "请在会员中心查看您的会员有效期。"),
+    ];
+    let channels = ["Web", "iOS", "Android", "微信小程序", "Web", "Android", "iOS", "Web", "微信小程序", "iOS", "Android"];
+    let statuses = ["已解决", "已解决", "处理中", "已解决", "待跟进", "已解决", "已解决", "处理中", "已解决"];
+    let headers: Vec<String> = ["会话 ID", "会话时间", "来源渠道", "用户提问", "首轮回复", "会话状态", "响应时长"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let n = 129_015usize;
+    let mut rows = Vec::with_capacity(n);
+    // 基准时间 2026-09-08 14:36:42 UTC，按 13200ms 递减，手工格式化避免依赖 chrono。
+    let base_secs: i64 = 1_788_878_202;
+    for i in 0..n {
+        let secs = base_secs - (i as i64) * 13 - ((i as i64) % 3);
+        let (y, m, d) = civil_from_days(secs.div_euclid(86400));
+        let tod = secs.rem_euclid(86400);
+        let time = format!(
+            "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+            tod / 3600,
+            (tod % 3600) / 60,
+            tod % 60
+        );
+        let id = 9_382_167_421i64 - (i as i64) * 5137 - ((i % 7) as i64) * 123;
+        rows.push(vec![
+            format!("20260908{id}"),
+            time,
+            channels[i % channels.len()].to_string(),
+            QA[i % QA.len()].0.to_string(),
+            QA[i % QA.len()].1.to_string(),
+            statuses[i % statuses.len()].to_string(),
+            format!("{:.1} s", 0.3 + (((i * 17 + 9) % 29) as f64) / 10.0),
+        ]);
+    }
+    let col_widths = vec![206.0, 196.0, 140.0, 210.0, 270.0, 138.0, 136.0];
+    // 估算等价 CSV 体积（UTF-8 字节 + 分隔符 + 换行），用于状态栏展示。
+    let mut est: u64 = headers.iter().map(|h| h.len() as u64 + 1).sum::<u64>() + 1;
+    for row in &rows {
+        est += row.iter().map(|c| c.len() as u64 + 1).sum::<u64>() + 1;
+    }
+    let mut data = CsvData::from_rows(None, "客服会话记录.csv".into(), headers, rows);
+    data.col_widths = col_widths;
+    data.file_len = est;
+    data.parse_ms = t0.elapsed().as_millis();
+    Arc::new(data)
+}
+
+/// Howard Hinnant 的 civil_from_days 算法：自 1970-01-01 起的天数 -> (年, 月, 日)。
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// 行数（换行数 + 1）。
+pub fn line_count(s: &str) -> usize {
+    if !s.contains(['\n', '\r']) {
+        return 1;
+    }
+    let mut lines = 1usize;
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                lines += 1;
+            }
+            '\n' => lines += 1,
+            _ => {}
+        }
+    }
+    lines
+}
+
+/// 单元格的单行预览：换行折成 " ⏎ "、制表符折成空格，最多保留 max_chars 个字符。
+/// 避免把几万字的字段整段交给文本排版。
+pub fn cell_preview(s: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(max_chars.min(s.len()) + 8);
+    let mut chars = s.chars().peekable();
+    let mut count = 0usize;
+    while let Some(ch) = chars.next() {
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str(" ⏎ ");
+                count += 1;
+            }
+            '\n' => {
+                out.push_str(" ⏎ ");
+                count += 1;
+            }
+            '\t' => {
+                out.push(' ');
+                count += 1;
+            }
+            _ => {
+                out.push(ch);
+                count += 1;
+            }
+        }
+    }
+    out
+}
+
+/// 截取详情预览文本：超过 max_chars 时截断并标记。
+pub fn detail_text(s: &str, max_chars: usize) -> (String, bool) {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => (s[..byte_idx].to_string(), true),
+        None => (s.to_string(), false),
+    }
+}
+
+pub fn is_multiline(s: &str) -> bool {
+    s.contains(['\n', '\r'])
+}
+
+/// 自然排序（数字按数值比较，忽略大小写）。
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let a = a.trim();
+    let b = b.trim();
+    if let (Ok(x), Ok(y)) = (a.parse::<f64>(), b.parse::<f64>()) {
+        return x.partial_cmp(&y).unwrap_or(Ordering::Equal);
+    }
+    let (mut ai, mut bi) = (a.chars().peekable(), b.chars().peekable());
+    let mut ac = ai.next();
+    let mut bc = bi.next();
+    loop {
+        match (ac, bc) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                if x.is_ascii_digit() && y.is_ascii_digit() {
+                    let mut xs = String::from(x);
+                    while let Some(&c) = ai.peek() {
+                        if c.is_ascii_digit() { xs.push(c); ai.next(); } else { break; }
+                    }
+                    let mut ys = String::from(y);
+                    while let Some(&c) = bi.peek() {
+                        if c.is_ascii_digit() { ys.push(c); bi.next(); } else { break; }
+                    }
+                    let xn = xs.trim_start_matches('0');
+                    let yn = ys.trim_start_matches('0');
+                    let ord = xn.len().cmp(&yn.len()).then_with(|| xn.cmp(yn));
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                } else {
+                    let ord = x.to_lowercase().cmp(y.to_lowercase());
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                ac = ai.next();
+                bc = bi.next();
+            }
+        }
+    }
+}
+
+// ============================================================
+// 搜索 / 筛选 / 排序（并行、按需解析）
+// ============================================================
+
+fn n_threads() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 32)
+}
+
+/// 把 0..n 个任务分给多个线程，结果按任务顺序返回。
+fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    if n <= 1 {
+        return (0..n).map(&f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut slots: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..n_threads().min(n))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, AtOrd::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        out.push((i, f(i)));
+                    }
+                    out
+                })
+            })
+            .collect();
+        for h in handles {
+            for (i, v) in h.join().unwrap() {
+                slots[i] = Some(v);
+            }
+        }
+    });
+    slots.into_iter().map(|s| s.unwrap()).collect()
+}
+
+/// 多线程稳定排序：各段并行排序后两两归并。
+fn par_sort_by<T: Send>(v: Vec<T>, cmp: &(impl Fn(&T, &T) -> Ordering + Sync)) -> Vec<T> {
+    let t = n_threads();
+    if v.len() < 50_000 || t == 1 {
+        let mut v = v;
+        v.sort_by(cmp);
+        return v;
+    }
+    let per = v.len().div_ceil(t);
+    let mut runs: Vec<Vec<T>> = Vec::new();
+    let mut rest = v;
+    while rest.len() > per {
+        let tail = rest.split_off(per);
+        runs.push(rest);
+        rest = tail;
+    }
+    runs.push(rest);
+    std::thread::scope(|s| {
+        for r in runs.iter_mut() {
+            s.spawn(move || r.sort_by(cmp));
+        }
+    });
+    while runs.len() > 1 {
+        let mut pairs = Vec::new();
+        let mut it = runs.into_iter();
+        while let Some(a) = it.next() {
+            pairs.push((a, it.next()));
+        }
+        runs = std::thread::scope(|s| {
+            let hs: Vec<_> = pairs
+                .into_iter()
+                .map(|(a, b)| {
+                    s.spawn(move || match b {
+                        None => a,
+                        Some(b) => {
+                            let mut out = Vec::with_capacity(a.len() + b.len());
+                            let (mut ia, mut ib) = (a.into_iter().peekable(), b.into_iter().peekable());
+                            loop {
+                                match (ia.peek(), ib.peek()) {
+                                    (Some(x), Some(y)) => {
+                                        if cmp(y, x) == Ordering::Less {
+                                            out.push(ib.next().unwrap());
+                                        } else {
+                                            out.push(ia.next().unwrap());
+                                        }
+                                    }
+                                    (Some(_), None) => {
+                                        out.extend(ia);
+                                        break;
+                                    }
+                                    (None, _) => {
+                                        out.extend(ib);
+                                        break;
+                                    }
+                                }
+                            }
+                            out
+                        }
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+    }
+    runs.pop().unwrap_or_default()
+}
+
+/// 字节级匹配：先在原始字节里找关键词，命中的行才继续。
+/// exact=true 时（UTF-8 文件、关键词不含引号且非 ASCII 字符都无大小写），
+/// “字段原始字节中能找到”与“解码后小写包含”完全等价，可直接逐字段判定，无需解码分配；
+/// 否则只作预筛（保证不漏），命中后再完整解码校验。
+struct Needle {
+    finder: Option<memchr::memmem::Finder<'static>>,
+    /// 在 ASCII 小写化后的字节上查找
+    fold: bool,
+    exact: bool,
+}
+
+fn caseless(c: char) -> bool {
+    c.to_lowercase().eq([c]) && c.to_uppercase().eq([c])
+}
+
+impl Needle {
+    fn new(needle: &str, gb: bool) -> Self {
+        use memchr::memmem::Finder;
+        let any = Needle { finder: None, fold: false, exact: false };
+        if needle.is_empty() {
+            return any;
+        }
+        let no_quote = !needle.contains('"');
+        let non_ascii_caseless = needle.chars().all(|c| c.is_ascii() || caseless(c));
+        let has_letters = needle.bytes().any(|b| b.is_ascii_alphabetic());
+        // GB18030 的双字节尾字节可能落在 A-Z，ASCII 小写化会破坏中文字节，只有纯 ASCII 关键词可折叠
+        if no_quote && non_ascii_caseless && (!gb || needle.is_ascii() || !has_letters) {
+            let bytes: Vec<u8> = if gb {
+                encoding_rs::GB18030.encode(needle).0.into_owned()
+            } else {
+                needle.as_bytes().to_vec()
+            };
+            return Needle { finder: Some(Finder::new(&bytes).into_owned()), fold: has_letters, exact: !gb };
+        }
+        // 其他情况：取最长一段“无大小写、非引号”的字符做预筛
+        let mut best = "";
+        for run in needle.split(|c: char| c == '"' || !caseless(c) || (gb && c.is_ascii_alphabetic())) {
+            if run.len() > best.len() {
+                best = run;
+            }
+        }
+        if best.len() < 2 {
+            return any;
+        }
+        let bytes: Vec<u8> = if gb {
+            encoding_rs::GB18030.encode(best).0.into_owned()
+        } else {
+            best.as_bytes().to_vec()
+        };
+        Needle { finder: Some(Finder::new(&bytes).into_owned()), fold: false, exact: false }
+    }
+
+    /// hay：原始字节；low：ASCII 小写化后的同长字节（fold 模式使用）。
+    fn find(&self, hay: &[u8], low: &[u8]) -> bool {
+        match &self.finder {
+            None => true,
+            Some(f) => f.find(if self.fold { low } else { hay }).is_some(),
+        }
+    }
+}
+
+fn contains_lower(s: &str, needle: &str) -> bool {
+    if s.is_ascii() {
+        s.len() >= needle.len() && s.to_ascii_lowercase().contains(needle)
+    } else {
+        s.to_lowercase().contains(needle)
+    }
+}
+
+/// 计算可见行顺序：全局搜索 + 列筛选 + 排序（后台线程执行）。
+/// 返回 None 表示无筛选无排序（全部行、原顺序），省掉一个与行数等长的数组。
+pub fn compute_view(
+    data: &CsvData,
+    query: &str,
+    filter_col: Option<usize>,
+    filter_text: &str,
+    sort_col: Option<usize>,
+    sort_desc: bool,
+) -> Option<Vec<u32>> {
+    let q = query.trim().to_lowercase();
+    let ft = filter_text.trim().to_lowercase();
+    let fcol = filter_col.filter(|_| !ft.is_empty());
+    if q.is_empty() && fcol.is_none() && sort_col.is_none() {
+        return None;
+    }
+    let ranges = data.row_ranges();
+    let gb = data.gb();
+    let delim = data.delimiter as u8;
+
+    let rows: Vec<u32> = if q.is_empty() && fcol.is_none() {
+        (0..data.n_rows() as u32).collect()
+    } else {
+        let nq = Needle::new(&q, gb);
+        let nf = Needle::new(&ft, gb);
+        let need_fold = nq.fold || nf.fold;
+        par_map(ranges.len(), |k| {
+            let (lo, hi) = ranges[k];
+            let mut out = Vec::new();
+            let mut low: Vec<u8> = Vec::new();
+            for raw in lo..hi {
+                let edited = data.edits.contains_key(&(raw as u32));
+                if !edited {
+                    if let Some(b) = data.row_bytes(raw) {
+                        low.clear();
+                        if need_fold {
+                            low.extend(b.iter().map(u8::to_ascii_lowercase));
+                        }
+                        if !nq.find(b, &low) || !nf.find(b, &low) {
+                            continue;
+                        }
+                        // UTF-8 未修改行：逐字段判定，能用字节匹配就不解码
+                        if !gb {
+                            let base = b.as_ptr() as usize;
+                            let field_hit = |n: &Needle, needle: &str, f: &[u8], quoted: bool| -> bool {
+                                if n.exact {
+                                    let off = f.as_ptr() as usize - base;
+                                    n.find(f, if n.fold { &low[off..off + f.len()] } else { f })
+                                } else {
+                                    contains_lower(&materialize(f, quoted), needle)
+                                }
+                            };
+                            let mut ok_f = fcol.is_none();
+                            let mut ok_q = q.is_empty();
+                            for_each_field(b, delim, |c, f, quoted| {
+                                if !ok_f && Some(c) == fcol {
+                                    ok_f = field_hit(&nf, &ft, f, quoted);
+                                    if !ok_f {
+                                        return false;
+                                    }
+                                }
+                                if !ok_q && field_hit(&nq, &q, f, quoted) {
+                                    ok_q = true;
+                                }
+                                !(ok_f && ok_q)
+                            });
+                            if ok_f && ok_q {
+                                out.push(raw as u32);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let fields = data.fields(raw);
+                if let Some(c) = fcol {
+                    let cell = fields.get(c).map(String::as_str).unwrap_or("");
+                    if !contains_lower(cell, &ft) {
+                        continue;
+                    }
+                }
+                if q.is_empty() || fields.iter().any(|cell| contains_lower(cell, &q)) {
+                    out.push(raw as u32);
+                }
+            }
+            data.release_chunk(k);
+            out
+        })
+        .concat()
+    };
+
+    let Some(col) = sort_col else {
+        return Some(rows);
+    };
+    // 排序键：只取该列（最多 256 字符），数字预先解析
+    const KEY_MAX: usize = 256;
+    const B: usize = 1 << 16;
+    let nblk = rows.len().div_ceil(B);
+    let keyed: Vec<(u32, Option<f64>, Box<str>)> = par_map(nblk, |k| {
+        rows[k * B..((k + 1) * B).min(rows.len())]
+            .iter()
+            .map(|&raw| {
+                let mut s = data.cell(raw as usize, col);
+                if let Some((i, _)) = s.char_indices().nth(KEY_MAX) {
+                    s.truncate(i);
+                }
+                (raw, s.trim().parse::<f64>().ok(), s.into_boxed_str())
+            })
+            .collect::<Vec<_>>()
+    })
+    .concat();
+    data.release_all();
+    let cmp = |a: &(u32, Option<f64>, Box<str>), b: &(u32, Option<f64>, Box<str>)| {
+        let ord = match (a.1, b.1) {
+            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+            _ => natural_cmp(&a.2, &b.2),
+        };
+        if sort_desc { ord.reverse() } else { ord }
+    };
+    Some(par_sort_by(keyed, &cmp).into_iter().map(|k| k.0).collect())
+}
+
+// ============================================================
+// 复制 / 粘贴 / 选区统计
+// ============================================================
+
+/// 复制为 TSV（Excel / WPS / 飞书表格粘贴即成表格）时的单元格转义：
+/// 含制表符、换行或引号时整体加引号，内部引号写成 ""。
+fn tsv_cell(out: &mut String, v: &str) {
+    if v.contains(['\t', '\n', '\r', '"']) {
+        out.push('"');
+        out.push_str(&v.replace('"', "\"\""));
+        out.push('"');
+    } else {
+        out.push_str(v);
+    }
+}
+
+/// Markdown 表格单元格：| 转义、换行改 <br>。
+fn md_cell(out: &mut String, v: &str) {
+    let v = v.replace("\r\n", "\n").replace('\r', "\n");
+    out.push_str(&v.replace('|', "\\|").replace('\n', "<br>"));
+}
+
+/// 生成复制文本。markdown=false 输出 TSV（行以 \r\n 分隔，与 Excel 一致）；
+/// headers 为 Some 时在首行附表头（Markdown 总是带表头）。超过 max_bytes 返回 Err。
+pub fn copy_text(
+    data: &CsvData,
+    raws: impl Iterator<Item = usize>,
+    cols: &[usize],
+    headers: Option<&[String]>,
+    markdown: bool,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let mut out = String::new();
+    let line = |out: &mut String, cells: &mut dyn Iterator<Item = &str>| {
+        if markdown {
+            out.push('|');
+            for v in cells {
+                out.push(' ');
+                md_cell(out, v);
+                out.push_str(" |");
+            }
+        } else {
+            for (i, v) in cells.enumerate() {
+                if i > 0 {
+                    out.push('\t');
+                }
+                tsv_cell(out, v);
+            }
+        }
+        out.push_str(if markdown { "\n" } else { "\r\n" });
+    };
+    if let Some(h) = headers {
+        line(&mut out, &mut h.iter().map(String::as_str));
+        if markdown {
+            out.push('|');
+            for _ in cols {
+                out.push_str(" --- |");
+            }
+            out.push('\n');
+        }
+    }
+    for raw in raws {
+        let row = data.row(raw);
+        line(&mut out, &mut cols.iter().map(|c| row.get(*c).map(String::as_str).unwrap_or("")));
+        if out.len() > max_bytes {
+            return Err(format!("内容超过 {} MB，请缩小选区", max_bytes >> 20));
+        }
+    }
+    // 去掉末尾换行：粘贴到单行输入框时不多出空行
+    while out.ends_with('\n') || out.ends_with('\r') {
+        out.pop();
+    }
+    Ok(out)
+}
+
+/// 解析剪贴板里的表格文本（TSV，兼容 Excel 的引号规则）。纯文本无制表符时即一个单元格或一列。
+pub fn parse_tsv(text: &str) -> Vec<Vec<String>> {
+    let text = text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text);
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut chars = text.chars().peekable();
+    let mut at_start = true;
+    while let Some(ch) = chars.next() {
+        if at_start && ch == '"' {
+            // 引号字段：直到「引号后紧跟制表符 / 换行 / 结尾」
+            let mut buf = String::new();
+            let mut closed = false;
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    match chars.peek() {
+                        Some('"') => {
+                            buf.push('"');
+                            chars.next();
+                        }
+                        None | Some('\t') | Some('\n') | Some('\r') => {
+                            closed = true;
+                            break;
+                        }
+                        _ => buf.push('"'),
+                    }
+                } else {
+                    buf.push(c);
+                }
+            }
+            if closed {
+                cur.push_str(&buf);
+            } else {
+                // 不成对的引号：按原文处理
+                cur.push('"');
+                cur.push_str(&buf);
+            }
+            at_start = false;
+            continue;
+        }
+        at_start = false;
+        match ch {
+            '\t' => {
+                row.push(std::mem::take(&mut cur));
+                at_start = true;
+            }
+            '\r' | '\n' => {
+                if ch == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                row.push(std::mem::take(&mut cur));
+                rows.push(std::mem::take(&mut row));
+                at_start = true;
+            }
+            c => cur.push(c),
+        }
+    }
+    row.push(cur);
+    rows.push(row);
+    rows
+}
+
+/// 选区统计（类似 Excel 状态栏）：非空单元格数、数值个数、求和、最小、最大。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stats {
+    pub filled: usize,
+    pub numeric: usize,
+    pub sum: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+/// 解析数值：允许首尾空格、千分位逗号、末尾百分号以外的普通数字。
+pub fn parse_number(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 64 {
+        return None;
+    }
+    let t: Cow<str> = if t.contains(',') { Cow::Owned(t.replace(',', "")) } else { Cow::Borrowed(t) };
+    let v = t.parse::<f64>().ok()?;
+    v.is_finite().then_some(v)
+}
+
+pub fn range_stats(data: &CsvData, raws: impl Iterator<Item = usize>, cols: &[usize]) -> Stats {
+    let mut st = Stats { min: f64::INFINITY, max: f64::NEG_INFINITY, ..Default::default() };
+    for raw in raws {
+        let row = data.row(raw);
+        for c in cols {
+            let v = row.get(*c).map(String::as_str).unwrap_or("");
+            if v.trim().is_empty() {
+                continue;
+            }
+            st.filled += 1;
+            if let Some(n) = parse_number(v) {
+                st.numeric += 1;
+                st.sum += n;
+                st.min = st.min.min(n);
+                st.max = st.max.max(n);
+            }
+        }
+    }
+    st
+}
+
+// ============================================================
+// 保存
+// ============================================================
+
+/// 保存后的新文件：映射与重建好的行索引（行号不变，可直接替换）。
+pub struct Saved {
+    pub map: Arc<memmap2::Mmap>,
+    pub index: RowIndex,
+    pub file_len: u64,
+}
+
+fn join_fields(fields: &[String], delim: char) -> String {
+    let mut out = String::new();
+    for (i, f) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(delim);
+        }
+        let need = f.contains([delim, '"', '\n', '\r']) || (fields.len() == 1 && f.is_empty());
+        if need {
+            out.push('"');
+            out.push_str(&f.replace('"', "\"\""));
+            out.push('"');
+        } else {
+            out.push_str(f);
+        }
+    }
+    out
+}
+
+fn trailing_eol(b: &[u8]) -> &[u8] {
+    &b[trim_eol(b).len()..]
+}
+
+/// 覆盖保存到原文件：先写临时文件再原子替换。
+/// 未修改的行从映射区整段拷贝（保留原编码、换行符与空行），修改过的行按原编码重新序列化。
+pub fn save_csv(data: &CsvData) -> anyhow::Result<Saved> {
+    let Some(path) = data.path.as_ref() else {
+        anyhow::bail!("示例数据不支持保存");
+    };
+    let Source::Map { map, index } = &data.source else {
+        anyhow::bail!("该数据不支持保存");
+    };
+    let all: &[u8] = map;
+    let tmp = path.with_extension("csv.tmp");
+    let file = std::fs::File::create(&tmp)?;
+    let mut w = std::io::BufWriter::with_capacity(8 << 20, file);
+    let first_base = index.chunks.first().map(|c| c.base as usize).unwrap_or(all.len());
+    w.write_all(&all[..first_base])?;
+    let mut pos = first_base as u64;
+    let mut new_index = RowIndex::default();
+    for (k, chunk) in index.chunks.iter().enumerate() {
+        let lo = index.starts[k] as u32;
+        let hi = lo + chunk.len() as u32;
+        let new_base = pos;
+        if data.edits.range(lo..hi).next().is_none() {
+            // 整块未修改：一次拷贝，行偏移原样复用
+            w.write_all(&all[chunk.base as usize..chunk.end as usize])?;
+            pos += chunk.end - chunk.base;
+            new_index.push(Arc::new(IndexChunk {
+                base: new_base,
+                end: pos,
+                rel: chunk.rel.clone(),
+                max_fields: chunk.max_fields,
+            }));
+            release(map, chunk.base as usize, chunk.end as usize);
+            continue;
+        }
+        let mut rel = Vec::with_capacity(chunk.len());
+        let lead = chunk.rel[0] as usize;
+        w.write_all(&all[chunk.base as usize..chunk.base as usize + lead])?;
+        pos += lead as u64;
+        for i in 0..chunk.len() {
+            let (s, e) = chunk.span(i);
+            rel.push((pos - new_base) as u32);
+            let raw = lo + i as u32;
+            if data.edits.contains_key(&raw) {
+                let line = join_fields(&data.row(raw as usize), data.delimiter);
+                let bytes: Cow<[u8]> = if data.gb() {
+                    encoding_rs::GB18030.encode(&line).0
+                } else {
+                    Cow::Borrowed(line.as_bytes())
+                };
+                let eol = trailing_eol(&all[s..e]);
+                w.write_all(&bytes)?;
+                w.write_all(eol)?;
+                pos += (bytes.len() + eol.len()) as u64;
+            } else {
+                w.write_all(&all[s..e])?;
+                pos += (e - s) as u64;
+            }
+        }
+        if pos - new_base > u32::MAX as u64 {
+            anyhow::bail!("保存后单块超过 4GB");
+        }
+        new_index.push(Arc::new(IndexChunk { base: new_base, end: pos, rel: Arc::new(rel), max_fields: chunk.max_fields }));
+        release(map, chunk.base as usize, chunk.end as usize);
+    }
+    // 尾部（无数据行时即整份文件剩余部分）
+    let last_end = index.chunks.last().map(|c| c.end as usize).unwrap_or(first_base);
+    w.write_all(&all[last_end..])?;
+    pos += (all.len() - last_end) as u64;
+    let file = w.into_inner().map_err(|e| anyhow::anyhow!("{e}"))?;
+    file.sync_all()?;
+    drop(file);
+    // Windows 上可以替换仍被映射的旧文件；旧映射在被释放前继续可读。
+    std::fs::rename(&tmp, path)?;
+    let f = std::fs::File::open(path)?;
+    let new_map = Arc::new(unsafe { memmap2::Mmap::map(&f)? });
+    anyhow::ensure!(new_map.len() as u64 == pos, "保存后文件长度不一致");
+    Ok(Saved { map: new_map, index: new_index, file_len: pos })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mem(rows: Vec<Vec<&str>>) -> CsvData {
+        let rows = rows.into_iter().map(|r| r.into_iter().map(String::from).collect()).collect();
+        CsvData::from_rows(None, "t".into(), vec!["a".into(), "b".into()], rows)
+    }
+
+    fn tmpfile(name: &str, bytes: &[u8]) -> PathBuf {
+        let dir = std::env::temp_dir().join("rustcsv_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    fn all_rows(d: &CsvData) -> Vec<Vec<String>> {
+        (0..d.n_rows()).map(|r| d.row(r)).collect()
+    }
+
+    #[test]
+    fn filter_matches_all_columns_case_insensitive() {
+        let d = mem(vec![vec!["Alice", "北京"], vec!["bob", "上海"], vec!["CHARLIE", "alice@example.com"]]);
+        assert_eq!(compute_view(&d, "  ALICE ", None, "", None, false), Some(vec![0, 2]));
+        assert_eq!(compute_view(&d, "", None, "", None, false), None);
+        assert_eq!(compute_view(&d, "不存在", None, "", None, false), Some(vec![]));
+        assert_eq!(compute_view(&d, "", Some(1), "上海", None, false), Some(vec![1]));
+    }
+
+    #[test]
+    fn sort_is_numeric_aware() {
+        let d = mem(vec![vec!["item 10"], vec!["item 2"], vec!["item 1"]]);
+        assert_eq!(compute_view(&d, "", None, "", Some(0), false), Some(vec![2, 1, 0]));
+        assert_eq!(compute_view(&d, "", None, "", Some(0), true), Some(vec![0, 1, 2]));
+    }
+
+    #[test]
+    fn field_parser_matches_csv_crate() {
+        let samples: [&[u8]; 7] = [
+            b"a,b,c\n",
+            b"\"x,y\",\"he said \"\"hi\"\"\",z\r\n",
+            b"\"multi\nline\",2\n\n\n",
+            b"a,,\n",
+            b"\"\"\n",
+            b"only",
+            b"\"q\"tail,next\n",
+        ];
+        for s in samples {
+            let mut r = csv::ReaderBuilder::new().has_headers(false).flexible(true).from_reader(s);
+            let want: Vec<String> = r.records().next().unwrap().unwrap().iter().map(String::from).collect();
+            assert_eq!(split_fields(s, b','), want, "row {:?}", String::from_utf8_lossy(s));
+        }
+        assert_eq!(nth_field(b"a,\"b,c\",d\n", b',', 1).as_deref(), Some("b,c"));
+    }
+
+    #[test]
+    fn mapped_load_matches_csv_crate_across_chunks() {
+        // 小块（1KB）强制多块并行，覆盖跨块的带引号换行、空行、CRLF
+        let mut text = String::from("\u{feff}id,name,note\r\n");
+        for i in 0..3000 {
+            match i % 4 {
+                0 => text.push_str(&format!("{i},用户{i},\"第一行\n第二行，含逗号, 和\"\"引号\"\"\"\r\n")),
+                1 => text.push_str(&format!("{i},name-{i},plain\n\n")),
+                2 => text.push_str(&format!("{i},\"q{i}\",\n")),
+                _ => text.push_str(&format!("{i},x,\"a\r\nb\"\n")),
+            }
+        }
+        let p = tmpfile("mapped.csv", text.as_bytes());
+        let d = load_blocking_with(&p, 1024, 1024).unwrap();
+        let mut r = csv::ReaderBuilder::new().flexible(true).from_reader(text.trim_start_matches('\u{feff}').as_bytes());
+        let want: Vec<Vec<String>> = r.records().map(|x| x.unwrap().iter().map(String::from).collect()).collect();
+        assert_eq!(d.headers, vec!["id", "name", "note"]);
+        assert!(matches!(&d.source, Source::Map { index, .. } if index.chunks.len() > 10));
+        assert_eq!(all_rows(&d), want);
+        assert_eq!(d.n_cols, 3);
+        // 搜索 / 筛选 / 排序在映射数据上与预期一致
+        let hit = compute_view(&d, "NAME-1", None, "", None, false).unwrap();
+        assert!(hit.iter().all(|&r| d.cell(r as usize, 1).contains("name-1")));
+        assert_eq!(hit.len(), want.iter().filter(|r| r[1].contains("name-1")).count());
+        let zh = compute_view(&d, "第二行", None, "", None, false).unwrap();
+        assert_eq!(zh.len(), 750);
+        let q = compute_view(&d, "", Some(2), "\"引号\"", None, false).unwrap();
+        assert_eq!(q.len(), 750);
+        let sorted = compute_view(&d, "", None, "", Some(0), true).unwrap();
+        assert_eq!(d.cell(sorted[0] as usize, 0), "2999");
+        assert_eq!(sorted.len(), 3000);
+    }
+
+    #[test]
+    fn save_preserves_untouched_bytes_and_encoding() {
+        let text = "名称,备注\r\n苹果,\"含\"\"引号\"\",逗号\"\r\n香蕉,\r\n\r\n樱桃,\"多\n行\"\r\n";
+        let p = tmpfile("roundtrip.csv", text.as_bytes());
+        let mut d = load_blocking(&p).unwrap();
+        assert_eq!(d.n_rows(), 3);
+        d.set_edit(1, 1, "新的,备注\n第二行".into());
+        let saved = save_csv(&d).unwrap();
+        let out = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(out, "名称,备注\r\n苹果,\"含\"\"引号\"\",逗号\"\r\n香蕉,\"新的,备注\n第二行\"\r\n\r\n樱桃,\"多\n行\"\r\n");
+        assert_eq!(saved.index.len(), 3);
+        // 用新索引读取结果正确
+        d.source = Source::Map { map: saved.map, index: saved.index };
+        d.edits.clear();
+        assert_eq!(d.cell(1, 1), "新的,备注\n第二行");
+        assert_eq!(d.cell(2, 1), "多\n行");
+        // 设回原值会移除覆盖层
+        d.set_edit(0, 0, "苹果".into());
+        assert!(d.edits.is_empty());
+        drop(d);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn gb18030_is_decoded_lazily_and_saved_in_gb18030() {
+        let (bytes, _, _) = encoding_rs::GB18030.encode("城市,人口\n北京,2189\n上海,2487\n");
+        let p = tmpfile("gb.csv", &bytes);
+        let mut d = load_blocking(&p).unwrap();
+        assert_eq!(d.encoding, "GB18030");
+        assert_eq!(d.headers, vec!["城市", "人口"]);
+        assert_eq!(d.row(1), vec!["上海", "2487"]);
+        assert_eq!(compute_view(&d, "北京", None, "", None, false), Some(vec![0]));
+        d.set_edit(0, 0, "广州".into());
+        save_csv(&d).unwrap();
+        let raw = std::fs::read(&p).unwrap();
+        let (txt, _, bad) = encoding_rs::GB18030.decode(&raw);
+        assert!(!bad);
+        assert_eq!(txt, "城市,人口\n广州,2189\n上海,2487\n");
+        drop(d);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn byte_search_agrees_with_naive_search() {
+        let mut text = String::from("a,b,c\n");
+        let vals = ["Hello 世界", "HELLO", "zzzz不存在的词ZZZZ", "\"引号\"内", "Straße", "ПРИВЕТ мир", "a\nb", "x,y"];
+        for i in 0..400 {
+            let v = |k: usize| {
+                let s = vals[(i * 7 + k * 3) % vals.len()];
+                format!("\"{}\"", s.replace('"', "\"\""))
+            };
+            text.push_str(&format!("{},{},{}\n", v(0), v(1), v(2)));
+        }
+        let p = tmpfile("needles.csv", text.as_bytes());
+        let d = load_blocking(&p).unwrap();
+        let naive = |q: &str, fc: Option<usize>, ft: &str| -> Vec<u32> {
+            let (q, ft) = (q.trim().to_lowercase(), ft.trim().to_lowercase());
+            (0..d.n_rows() as u32)
+                .filter(|&r| {
+                    let row = d.row(r as usize);
+                    let okf = match fc {
+                        Some(c) if !ft.is_empty() => row.get(c).map(|s| s.to_lowercase().contains(&ft)).unwrap_or(false),
+                        _ => true,
+                    };
+                    okf && (q.is_empty() || row.iter().any(|s| s.to_lowercase().contains(&q)))
+                })
+                .collect()
+        };
+        for q in ["hello", "世界", "ZZZZ不存在", "\"引号\"", "引号\"内", "STRASSE", "straße", "привет", "o 世", "a\nb", ",", "x,y", "不存在的词zz"] {
+            assert_eq!(compute_view(&d, q, None, "", None, false).unwrap(), naive(q, None, ""), "query {q:?}");
+            assert_eq!(compute_view(&d, "", Some(1), q, None, false).unwrap(), naive("", Some(1), q), "filter {q:?}");
+        }
+    }
+
+    #[test]
+    fn single_row_file_uses_placeholder_headers() {
+        let p = tmpfile("single.csv", b"a,b,c");
+        let d = load_blocking(&p).unwrap();
+        assert_eq!(d.headers, vec!["列1", "列2", "列3"]);
+        assert_eq!(d.row(0), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn split_bounds_respect_quotes() {
+        let body = b"a,\"line1\nline2\"\nb,c\nd,e\nf,g\n";
+        let cuts = split_record_bounds(body, 4, 6, &|_, _| {});
+        assert_eq!(cuts[0], 0);
+        assert_eq!(*cuts.last().unwrap(), body.len());
+        assert!(cuts.len() > 2);
+        for w in cuts.windows(2) {
+            let chunk = &body[w[0]..w[1]];
+            let mut rdr = csv::ReaderBuilder::new().has_headers(false).flexible(true).from_reader(chunk);
+            for r in rdr.records() {
+                assert_eq!(r.unwrap().len(), 2, "chunk {:?}", String::from_utf8_lossy(chunk));
+            }
+        }
+    }
+
+    /// 大文件基准（默认忽略）：
+    /// RUSTCSV_BENCH=<只读大文件> [RUSTCSV_BENCH_SAVE=<可写入的副本>] cargo test --release bench_big -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_big() {
+        let t = std::time::Instant::now;
+        if let Ok(p) = std::env::var("RUSTCSV_BENCH") {
+            let t0 = t();
+            let d = load_blocking(Path::new(&p)).unwrap();
+            println!("load: {} rows, {} cols, {:?}, index {:.1} MB", d.n_rows(), d.n_cols, t0.elapsed(), d.resident_bytes() as f64 / 1048576.0);
+            // 关键词可用环境变量替换为与自己数据相关的词
+            let word = std::env::var("RUSTCSV_BENCH_WORD").unwrap_or_else(|_| "的".into());
+            let ascii = std::env::var("RUSTCSV_BENCH_ASCII").unwrap_or_else(|_| "ID".into());
+            for (label, q, fc, ft, sc) in [
+                ("search word", word.as_str(), None, "", None),
+                ("search miss", "zzzz不存在的词zzzz", None, "", None),
+                ("search ascii-ci", ascii.as_str(), None, "", None),
+                ("filter col1", "", Some(1), word.as_str(), None),
+                ("sort col1", "", None, "", Some(1)),
+                ("filter+sort", "", Some(1), word.as_str(), Some(0)),
+            ] {
+                let t0 = t();
+                let v = compute_view(&d, q, fc, ft, sc, false).map(|v| v.len());
+                println!("{label}: {:?} rows in {:?}", v, t0.elapsed());
+            }
+            let t0 = t();
+            for r in (0..d.n_rows()).step_by(d.n_rows() / 1000 + 1) {
+                let _ = d.row(r);
+            }
+            println!("1000 random rows: {:?}", t0.elapsed());
+        }
+        if let Ok(p) = std::env::var("RUSTCSV_BENCH_SAVE") {
+            let p = Path::new(&p);
+            let mut d = load_blocking(p).unwrap();
+            let n = d.n_rows();
+            let before_last = d.row(n - 1);
+            d.set_edit(1, 1, "已编辑,含逗号
+和换行".into());
+            d.set_edit(n / 2, 0, "中间行".into());
+            let t0 = t();
+            let saved = save_csv(&d).unwrap();
+            println!("save {:.0} MB: {:?}", saved.file_len as f64 / 1048576.0, t0.elapsed());
+            drop(d);
+            let d2 = load_blocking(p).unwrap();
+            assert_eq!(d2.n_rows(), n);
+            assert_eq!(d2.cell(1, 1), "已编辑,含逗号
+和换行");
+            assert_eq!(d2.cell(n / 2, 0), "中间行");
+            assert_eq!(d2.row(n - 1), before_last);
+            println!("save verified");
+        }
+    }
+
+    #[test]
+    fn copy_and_paste_round_trip() {
+        let d = mem(vec![
+            vec!["普通", "含\t制表"],
+            vec!["多\n行", "含\"引号\""],
+            vec!["", "a|b"],
+        ]);
+        let tsv = copy_text(&d, 0..3, &[0, 1], None, false, 1 << 20).unwrap();
+        assert_eq!(tsv, "普通\t\"含\t制表\"\r\n\"多\n行\"\t\"含\"\"引号\"\"\"\r\n\ta|b");
+        let back = parse_tsv(&tsv);
+        assert_eq!(back, vec![
+            vec!["普通".to_string(), "含\t制表".into()],
+            vec!["多\n行".into(), "含\"引号\"".into()],
+            vec!["".into(), "a|b".into()],
+        ]);
+        let with_head = copy_text(&d, 0..1, &[1], Some(&["b".to_string()]), false, 1 << 20).unwrap();
+        assert_eq!(with_head, "b\r\n\"含\t制表\"");
+        let md = copy_text(&d, 1..3, &[0, 1], Some(&["a".to_string(), "b".to_string()]), true, 1 << 20).unwrap();
+        assert_eq!(md, "| a | b |\n| --- | --- |\n| 多<br>行 | 含\"引号\" |\n|  | a\\|b |");
+        assert!(copy_text(&d, 0..3, &[0, 1], None, false, 4).is_err());
+        // Excel 复制出来的常见形态
+        assert_eq!(parse_tsv("1\t2\r\n3\t4\r\n"), vec![vec!["1", "2"], vec!["3", "4"]]);
+        assert_eq!(parse_tsv("单个值"), vec![vec!["单个值"]]);
+        assert_eq!(parse_tsv("a\n\nb"), vec![vec!["a"], vec![""], vec!["b"]]);
+        assert_eq!(parse_tsv("\"未闭合"), vec![vec!["\"未闭合"]]);
+        assert_eq!(parse_tsv("5\"\tx"), vec![vec!["5\"", "x"]]);
+    }
+
+    #[test]
+    fn selection_stats() {
+        let d = mem(vec![vec!["1,200", "x"], vec![" 3.5 ", ""], vec!["-2", "7"]]);
+        let st = range_stats(&d, 0..3, &[0, 1]);
+        assert_eq!(st.filled, 5);
+        assert_eq!(st.numeric, 4);
+        assert!((st.sum - 1208.5).abs() < 1e-9);
+        assert_eq!((st.min, st.max), (-2.0, 1200.0));
+    }
+
+    #[test]
+    fn preview_and_detail_helpers() {
+        assert_eq!(line_count("one"), 1);
+        assert_eq!(line_count("a\nb\nc"), 3);
+        assert_eq!(line_count("a\r\nb\r\n"), 3);
+        assert_eq!(cell_preview("a\nb", 10), "a ⏎ b");
+        assert_eq!(cell_preview("abcdef", 3), "abc…");
+        let (t, cut) = detail_text("你好世界", 2);
+        assert_eq!(t, "你好");
+        assert!(cut);
+        let (t, cut) = detail_text("你好", 5);
+        assert_eq!(t, "你好");
+        assert!(!cut);
+    }
+
+    #[test]
+    fn demo_data_is_consistent() {
+        let d = demo_data();
+        assert_eq!(d.n_rows(), 129_015);
+        assert_eq!(d.headers.len(), 7);
+        assert_eq!(d.cell(0, 1), "2026-09-08 14:36:42");
+    }
+}

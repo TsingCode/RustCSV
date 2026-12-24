@@ -1,0 +1,21 @@
+# Rust 构建产物（体积很大，不要上传）
+/target/
+
+# 编译好的程序：通过 GitHub Releases 发布，不放进代码仓库
+*.exe
+*.pdb
+
+# 测试数据：可能含真实业务内容，一律不上传（需要时用 gen_test_csv.py 重新生成）
+*.csv
+*.csv.tmp
+
+# 设计稿原型（含第三方工具配置，Logo 已复制到 assets/rustcsv.svg）
+/FigmaMake/
+
+# 编辑器 / 系统文件
+.vscode/
+.idea/
+.workbuddy/
+Thumbs.db
+Desktop.ini
+__pycache__/

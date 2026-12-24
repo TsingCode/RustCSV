@@ -1,0 +1,16 @@
+[package]
+name = "rustcsv-core"
+version = "0.1.0"
+edition = "2021"
+description = "RustCSV data layer: memory-mapped CSV with lazy row index, parallel search/sort, byte-preserving save"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+async-channel = "2.5"
+encoding_rs = "0.8"
+memchr = "2"
+memmap2 = "0.9"
+
+[dev-dependencies]
+csv = "1.3"
