@@ -33,6 +33,11 @@ else
     SUFFIX="universal"
 fi
 
+# 防呆：GPUI 的 macOS 后端必须带 font-kit 才能渲染文字，否则界面只有图标没有任何文字
+if ! cargo tree --target aarch64-apple-darwin -e features -i zed-font-kit >/dev/null 2>&1; then
+    echo "❌ 未启用 gpui_platform 的 font-kit 特性，macOS 版将不显示文字（见 Cargo.toml）"; exit 1
+fi
+
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 lipo -create -output "$APP/Contents/MacOS/RustCSV" "${BINS[@]}"

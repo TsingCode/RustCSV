@@ -33,7 +33,8 @@ const MOD: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
 
 /// 界面字体：各平台自带的中文 UI 字体
 const UI_FONT: &str = if cfg!(target_os = "macos") {
-    "PingFang SC"
+    // 系统界面字体（苹方 / San Francisco），中文由 CoreText 自动回退到苹方
+    ".SystemUIFont"
 } else if cfg!(target_os = "windows") {
     "Microsoft YaHei UI"
 } else {

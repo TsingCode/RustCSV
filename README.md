@@ -133,7 +133,7 @@ ARCHS=native bash scripts/bundle_macos.sh                # 只编本机芯片，
 
 产物在 `target/macos/`（`RustCSV.app`、`.dmg`、`.zip`）。没装完整 Xcode 时脚本自动改用运行时编译着色器（`--features runtime-shaders`）。
 
-macOS 上的差异：标题栏左侧是系统红黄绿按钮；快捷键用 `⌘`（⌘O / ⌘S / ⌘F / ⌘Z / ⌘C / ⌘V / ⌘A / ⌘←→ / ⌘Enter 应用面板编辑）；顶部菜单栏有「RustCSV / 文件 / 编辑」，⌘Q 退出；可在 Finder 里右键 CSV →「打开方式」→ RustCSV，或拖到 Dock 图标打开；界面字体为苹方。
+macOS 上的差异：标题栏左侧是系统红黄绿按钮；快捷键用 `⌘`（⌘O / ⌘S / ⌘F / ⌘Z / ⌘C / ⌘V / ⌘A / ⌘←→ / ⌘Enter 应用面板编辑）；顶部菜单栏有「RustCSV / 文件 / 编辑」，⌘Q 退出；可在 Finder 里右键 CSV →「打开方式」→ RustCSV，或拖到 Dock 图标打开；界面字体为系统字体（苹方 / San Francisco）。
 
 **首次打开被拦截（「Apple 无法检查其是否包含恶意软件」/「无法验证开发者」）**：程序只有临时签名，没有经过 Apple 公证（需要付费开发者账号）。解决办法任选其一，只需做一次：
 
