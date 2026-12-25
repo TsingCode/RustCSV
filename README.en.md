@@ -6,7 +6,7 @@
 
 <p align="center">
   A local viewer and editor for huge CSV files, built with <b>Rust + GPUI</b><br>
-  <b>~6 MB</b> · <b>first screen in milliseconds</b>, a 5 GB file fully loaded in ~1.6 s · files stay on your computer, nothing is uploaded
+  <b>Only ~6 MB · Instant GB-scale file loading · Ultra-low memory usage · 100% local processing</b>
 </p>
 
 <p align="center">
@@ -33,12 +33,13 @@
 
 Get the latest version from the [Releases](../../releases/latest) page. No runtime needs to be installed:
 
-| System | File | How to use |
-|---|---|---|
-| Windows 10 / 11 | `RustCSV-x.y.z-windows-x64.exe` | Single file, just double-click |
+| System                               | File                                | How to use                                 |
+| ------------------------------------ | ----------------------------------- | ------------------------------------------ |
+| Windows 10 / 11                      | `RustCSV-x.y.z-windows-x64.exe`     | Single file, just double-click             |
 | macOS 10.15+ (Apple Silicon & Intel) | `RustCSV-x.y.z-macos-universal.dmg` | Open it and drag RustCSV into Applications |
 
 The app isn't code-signed with a paid certificate, so the system blocks it the first time. You only need to allow it once:
+
 - **Windows**: when "Windows protected your PC" appears, click "More info" → "Run anyway".
 - **macOS**: when it says Apple cannot check it for malicious software, click "Done", open "System Settings → Privacy & Security", scroll to the bottom and click "Open Anyway" next to RustCSV, then enter your password. Or run `xattr -dr com.apple.quarantine /Applications/RustCSV.app` in Terminal.
 
@@ -48,12 +49,12 @@ The interface follows your system language (Chinese or English). Switch any time
 
 Measured on the same computer with the same files (not estimates). RustCSV opens a 5 GB file in about 1.6–2 seconds using under 400 MB of memory; Excel only loads the first ~1.05 million rows, and VS Code refuses to display the file or crashes when it runs out of memory.
 
-| Test file | RustCSV | Microsoft Excel | VS Code |
-|---|---|---|---|
-| 1M rows / 117 MB | **1.3 s · 178 MB** | 20.5 s · 459 MB | 10.2 s · 1.5 GB |
-| 8.7M rows / 1 GB | **0.9 s · 225 MB** | 25.2 s · 478 MB; "This data set is too large for the Excel grid", only the first 1,048,576 rows (~12%) are loaded | 19.2 s · 3.1 GB; shown as plain text with highlighting and folding turned off |
-| 43.5M rows / 5 GB | **2.0 s · 384 MB** | 24.2 s · 491 MB; same warning, only the first 1,048,576 rows (~2.4%) are loaded | Refuses to display by default; when forced, **crashes out of memory** after 37 s (peak 4.7 GB) |
-| [Public sample](#download-the-sample-file): 500K rows / 5 GB, JSON cells up to 45K characters | **1.6 s · 188 MB** | **300 s · 16 GB**, window "Not Responding" for ~56 s; still reports the data was not fully loaded | Refuses to display by default |
+| Test file                                                                                     | RustCSV            | Microsoft Excel                                                                                                   | VS Code                                                                                        |
+| --------------------------------------------------------------------------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| 1M rows / 117 MB                                                                              | **1.3 s · 178 MB** | 20.5 s · 459 MB                                                                                                   | 10.2 s · 1.5 GB                                                                                |
+| 8.7M rows / 1 GB                                                                              | **0.9 s · 225 MB** | 25.2 s · 478 MB; "This data set is too large for the Excel grid", only the first 1,048,576 rows (~12%) are loaded | 19.2 s · 3.1 GB; shown as plain text with highlighting and folding turned off                  |
+| 43.5M rows / 5 GB                                                                             | **2.0 s · 384 MB** | 24.2 s · 491 MB; same warning, only the first 1,048,576 rows (~2.4%) are loaded                                   | Refuses to display by default; when forced, **crashes out of memory** after 37 s (peak 4.7 GB) |
+| [Public sample](#download-the-sample-file): 500K rows / 5 GB, JSON cells up to 45K characters | **1.6 s · 188 MB** | **300 s · 16 GB**, window "Not Responding" for ~56 s; still reports the data was not fully loaded                 | Refuses to display by default                                                                  |
 
 - Values are "open time · peak memory". Open time = from launching the app until the data is shown and the CPU is idle again. Peak memory = private bytes (the "Commit size" in Task Manager), summed over the whole process tree for multi-process apps.
 - Excel is limited to 1,048,576 rows per sheet and 32,767 characters per cell; anything beyond is not shown. All Excel results were measured on a machine with 80 GB of RAM. On the last file Excel peaked at 16 GB — more than a typical 16 GB computer has available, which is why it often just freezes there.
@@ -109,18 +110,18 @@ To compare for yourself, download the sample used in the last row above (entirel
 
 ## Keyboard shortcuts
 
-| Action | Shortcut |
-|---|---|
-| Open / Save / Search | `Ctrl+O` / `Ctrl+S` / `Ctrl+F` |
-| Edit mode | `Ctrl+E` |
-| Undo / Redo | `Ctrl+Z` / `Ctrl+Shift+Z` (or `Ctrl+Y`) |
-| Multi-select | Drag, `Shift`+click, `Shift`+arrows; click a row number to select the row |
-| Select all / Copy / Copy with headers / Paste / Clear | `Ctrl+A` / `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+V` / `Delete` |
-| Move selection / Edit selected cell | Arrow keys / `Enter` |
-| Preview panel: new line / apply / revert | `Enter` / `Ctrl+Enter` / `Esc` |
-| Switch tabs | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+1…9` |
-| Context menu | Right-click a cell or row number |
-| Close popup / deselect | `Esc` |
+| Action                                                | Shortcut                                                                  |
+| ----------------------------------------------------- | ------------------------------------------------------------------------- |
+| Open / Save / Search                                  | `Ctrl+O` / `Ctrl+S` / `Ctrl+F`                                            |
+| Edit mode                                             | `Ctrl+E`                                                                  |
+| Undo / Redo                                           | `Ctrl+Z` / `Ctrl+Shift+Z` (or `Ctrl+Y`)                                   |
+| Multi-select                                          | Drag, `Shift`+click, `Shift`+arrows; click a row number to select the row |
+| Select all / Copy / Copy with headers / Paste / Clear | `Ctrl+A` / `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+V` / `Delete`                |
+| Move selection / Edit selected cell                   | Arrow keys / `Enter`                                                      |
+| Preview panel: new line / apply / revert              | `Enter` / `Ctrl+Enter` / `Esc`                                            |
+| Switch tabs                                           | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+1…9`                                 |
+| Context menu                                          | Right-click a cell or row number                                          |
+| Close popup / deselect                                | `Esc`                                                                     |
 
 On macOS, `Ctrl` becomes `⌘`.
 
@@ -156,18 +157,18 @@ bash scripts/bundle_macos.sh                                     # → target/ma
 
 ## Project structure
 
-| Path | Purpose |
-|---|---|
-| `src/main.rs` | Entry point (no console window in release builds) |
-| `src/app.rs` | Main view: title bar with window buttons, tab bar, toolbar, virtual table, scrollbars, resizable / editable preview panel, status bar, menus and dialogs |
-| `src/document.rs` | Per-tab state: view order, row cache, filter / sort, hidden columns, column widths, undo / redo, switching to the new mapping after save |
-| `src/input.rs` | Text input (IME, selection, clipboard); `multiline()` mode with soft wrap and scrolling |
-| `src/settings.rs` | User settings (UI language, dark / light theme), defaulting to the system; stored in `RustCSV/settings.ini` under the OS app-config directory |
-| `src/theme.rs` / `src/icons.rs` | Dark / light palettes and layout constants; embedded Lucide icons and logo |
+| Path                               | Purpose                                                                                                                                                                                           |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/main.rs`                      | Entry point (no console window in release builds)                                                                                                                                                 |
+| `src/app.rs`                       | Main view: title bar with window buttons, tab bar, toolbar, virtual table, scrollbars, resizable / editable preview panel, status bar, menus and dialogs                                          |
+| `src/document.rs`                  | Per-tab state: view order, row cache, filter / sort, hidden columns, column widths, undo / redo, switching to the new mapping after save                                                          |
+| `src/input.rs`                     | Text input (IME, selection, clipboard); `multiline()` mode with soft wrap and scrolling                                                                                                           |
+| `src/settings.rs`                  | User settings (UI language, dark / light theme), defaulting to the system; stored in `RustCSV/settings.ini` under the OS app-config directory                                                     |
+| `src/theme.rs` / `src/icons.rs`    | Dark / light palettes and layout constants; embedded Lucide icons and logo                                                                                                                        |
 | `core/src/lib.rs` (`rustcsv-core`) | Data layer: mmap + chunked row index, zero-copy field parsing, edit overlay, parallel search / filter / sort, byte-preserving save, encoding / delimiter detection, i18n, sample data, unit tests |
-| `assets/` | Logo source and icons (`icon.ico` embedded via `build.rs`, `icon.icns` and `macos/Info.plist` for the app bundle) |
-| `scripts/bundle_macos.sh` | Build and package `.app` / `.dmg` / `.zip` on a Mac |
-| `.github/workflows/release.yml` | Builds Windows + macOS and publishes a Release when a `v*` tag is pushed |
+| `assets/`                          | Logo source and icons (`icon.ico` embedded via `build.rs`, `icon.icns` and `macos/Info.plist` for the app bundle)                                                                                 |
+| `scripts/bundle_macos.sh`          | Build and package `.app` / `.dmg` / `.zip` on a Mac                                                                                                                                               |
+| `.github/workflows/release.yml`    | Builds Windows + macOS and publishes a Release when a `v*` tag is pushed                                                                                                                          |
 
 ## Known limitations
 
