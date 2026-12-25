@@ -53,10 +53,10 @@ Measured on the same computer with the same files (not estimates). RustCSV opens
 | 1M rows / 117 MB | **1.3 s · 178 MB** | 20.5 s · 459 MB | 10.2 s · 1.5 GB |
 | 8.7M rows / 1 GB | **0.9 s · 225 MB** | 25.2 s · 478 MB; "This data set is too large for the Excel grid", only the first 1,048,576 rows (~12%) are loaded | 19.2 s · 3.1 GB; shown as plain text with highlighting and folding turned off |
 | 43.5M rows / 5 GB | **2.0 s · 384 MB** | 24.2 s · 491 MB; same warning, only the first 1,048,576 rows (~2.4%) are loaded | Refuses to display by default; when forced, **crashes out of memory** after 37 s (peak 4.7 GB) |
-| Real-world export: 500K rows / 4.97 GB, cells up to 45K characters | **3.3 s · 244 MB** | **130 s · 15 GB**, window "Not Responding" for ~22 s; still reports the data was not fully loaded | Not tested |
+| [Public sample](#download-the-sample-file): 500K rows / 5 GB, JSON cells up to 45K characters | **2.5 s · 188 MB** | **300 s · 16 GB**, window "Not Responding" for ~56 s; still reports the data was not fully loaded | Refuses to display by default |
 
 - Values are "open time · peak memory". Open time = from launching the app until the data is shown and the CPU is idle again. Peak memory = private bytes (the "Commit size" in Task Manager), summed over the whole process tree for multi-process apps.
-- Excel is limited to 1,048,576 rows per sheet and 32,767 characters per cell; anything beyond is not shown. All Excel results were measured on a machine with 80 GB of RAM. On the last file Excel peaked at 15 GB — more than a typical 16 GB computer has available, which is why it often just freezes there.
+- Excel is limited to 1,048,576 rows per sheet and 32,767 characters per cell; anything beyond is not shown. All Excel results were measured on a machine with 80 GB of RAM. On the last file Excel peaked at 16 GB — more than a typical 16 GB computer has available, which is why it often just freezes there.
 - RustCSV's numbers include the UI itself (~100 MB). Data is read from disk on demand, so memory does not grow linearly with file size.
 
 <details>
@@ -69,6 +69,15 @@ Measured on the same computer with the same files (not estimates). RustCSV opens
 - Measurement: `python scripts/bench_compare.py <rustcsv|excel|vscode|vscode-force> <csv path> [timeout seconds]`; results go to `target/bench/results.jsonl` and final window / dialog screenshots to `target/bench/shots/`
 
 </details>
+
+### Download the sample file
+
+To compare for yourself, download the sample used in the last row above (entirely fictional data: order logs of a made-up online store):
+
+- Download: [rustcsv_sample_5GB.zip](https://github.com/TsingCode/RustCSV/releases/download/sample-data/rustcsv_sample_5GB.zip) (650 MB, 5 GB unzipped)
+- Contents: 500K rows × 7 columns — timestamps like `2026-01-01 00:00:00`, 16–20 digit IDs, short Chinese titles, long JSON text (median ~4K characters, up to ~45K; about 2% are pretty-printed multi-line cells), `true` / `false`, 32-char hex and 40–48 char trace IDs
+- Or generate it locally, byte-for-byte identical: `python scripts/gen_sample_csv.py` (~2 minutes); `--rows 100000` makes a ~1 GB version
+- SHA-256: zip `0aa6e1196aa6062debc8b982ce0ced441b1558926bab7d99b25a419202b36a59`; csv `9b313d69590082249523b6b5bdd49cc16c406f36dd213c207da46e5e592e1127`
 
 ## Features
 
