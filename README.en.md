@@ -58,7 +58,7 @@ Measured on the same computer with the same files (not estimates). RustCSV opens
 - Values are "open time · peak memory". Open time = from launching the app until the data is shown and the CPU is idle again. Peak memory = private bytes (the "Commit size" in Task Manager), summed over the whole process tree for multi-process apps.
 - Excel is limited to 1,048,576 rows per sheet and 32,767 characters per cell; anything beyond is not shown. All Excel results were measured on a machine with 80 GB of RAM. On the last file Excel peaked at 16 GB — more than a typical 16 GB computer has available, which is why it often just freezes there.
 - For the public sample, "1.6 s" is the file loading time shown in RustCSV's status bar ("Opened in 1612 ms"); measured from launching the app as defined above, it is about 2.0 s.
-- RustCSV's numbers include the UI itself (~100 MB). Data is read from disk on demand, so memory does not grow linearly with file size.
+- RustCSV's numbers are the **peak during loading** (temporary memory for the multi-threaded index) and include the UI itself. Data is read from disk on demand, so memory does not grow linearly with file size. Once loading finishes, Task Manager's Processes tab shows about **50 MB** (measured with the public sample).
 
 <details>
 <summary>Test environment and how to reproduce</summary>
@@ -85,7 +85,7 @@ To compare for yourself, download the sample used in the last row above (entirel
 **Fast, with a tiny memory footprint**
 
 - **Huge files open instantly**: memory mapping plus a multi-threaded row index — first screen in ~0.3 s and a 5 GB file fully loaded in ~1.6 s; virtual scrolling stays smooth with tens of millions of rows.
-- **Memory barely grows with file size**: cells are not loaded into memory, only a 4-byte position per row; a 5 GB file takes just 100–400 MB.
+- **Memory barely grows with file size**: cells are not loaded into memory, only a 4-byte position per row; after opening a 5 GB file, Task Manager shows only about 50 MB.
 - **Search / filter / sort the whole table**: parallel scanning on all cores, results in ~0.5–1.2 s on a 5 GB file; numbers sort by value (natural sort).
 
 **Works like a spreadsheet**
