@@ -1,6 +1,6 @@
 [package]
 name = "rustcsv"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 description = "RustCSV: open and edit multi-GB CSV files instantly (Windows / macOS), built with Rust + GPUI"
 license = "MIT"
