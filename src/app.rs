@@ -1603,6 +1603,15 @@ fn mac_drag(d: gpui::Stateful<Div>) -> gpui::Stateful<Div> {
     })
 }
 
+/// 切换深 / 浅主题，立即生效并记住选择（下次启动沿用）。
+fn toggle_theme(cx: &mut Context<CsvViewer>) {
+    let mut t = cx.theme();
+    t.toggle();
+    crate::settings::save_theme(t.light);
+    cx.set_global(t);
+    cx.notify();
+}
+
 /// 统计数字显示：整数加千分位，小数最多 4 位。
 fn fmt_f64(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 {
@@ -1992,12 +2001,7 @@ impl CsvViewer {
                     .child(
                         icon_only_button(p, "theme-btn", if cx.theme().light { "moon" } else { "sun" }, 18.)
                             .occlude()
-                            .on_click(cx.listener(|_this, _ev: &ClickEvent, _w, cx| {
-                                let mut t = cx.theme();
-                                t.toggle();
-                                cx.set_global(t);
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|_this, _ev: &ClickEvent, _w, cx| toggle_theme(cx))),
                     )
                     .child(
                         icon_only_button(p, "settings-btn", "settings", 18.)
@@ -3393,12 +3397,7 @@ impl CsvViewer {
                 let theme_label = if light { t("深色外观", "Dark Appearance") } else { t("浅色外观", "Light Appearance") };
                 let row_label = if self.compact { t("标准行高", "Standard Row Height") } else { t("紧凑行高", "Compact Row Height") };
                 items = items
-                    .child(self.menu_item(p, theme_label, None, true, cx, |_this, _w, cx| {
-                        let mut t = cx.theme();
-                        t.toggle();
-                        cx.set_global(t);
-                        cx.notify();
-                    }))
+                    .child(self.menu_item(p, theme_label, None, true, cx, |_this, _w, cx| toggle_theme(cx)))
                     .child(self.menu_item(p, row_label, None, true, cx, |this, _w, cx| {
                         this.compact = !this.compact;
                         cx.notify();
@@ -4279,7 +4278,6 @@ pub fn run() {
             }
         }
     }
-    let start_light = std::env::var("RUSTCSV_LIGHT").is_ok();
     // 界面语言：环境变量 RUSTCSV_LANG（zh / en）> 上次的选择 > 系统语言（非中文系统默认英文）
     i18n::set_en(crate::settings::initial_lang_en());
 
@@ -4290,13 +4288,15 @@ pub fn run() {
         let _ = url_tx.send_blocking(urls);
     });
     app.run(move |cx: &mut App| {
-        let theme = if start_light {
-            let mut t = Theme::dark();
-            t.toggle();
-            t
-        } else {
-            Theme::dark()
-        };
+        // 主题：RUSTCSV_LIGHT > 上次的选择 > 系统外观（首次启动跟随系统深色 / 浅色）
+        let system_light = matches!(
+            cx.window_appearance(),
+            gpui::WindowAppearance::Light | gpui::WindowAppearance::VibrantLight
+        );
+        let mut theme = Theme::dark();
+        if crate::settings::initial_theme_light(system_light) {
+            theme.toggle();
+        }
         cx.set_global(theme);
         cx.bind_keys(key_bindings());
         if cfg!(target_os = "macos") {

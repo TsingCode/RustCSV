@@ -92,9 +92,9 @@ Measured on the same computer with the same files (not estimates). RustCSV opens
 
 **Details**
 
-- **Chinese & English UI**: follows the system language; switch from the title bar and the choice is remembered.
+- **Chinese / English UI, dark / light themes**: the first launch follows your system language and appearance; switch from the title bar and your choice is remembered.
 - **Tabs**: open many files at once; the tab bar scrolls, `Ctrl+Tab` / `Ctrl+1…9` to switch.
-- **Auto-detects** encoding and delimiter (comma / tab / semicolon / pipe); dark / light themes, zoom, compact rows.
+- **Auto-detects** encoding and delimiter (comma / tab / semicolon / pipe); zoom, compact rows.
 - **Ways to open**: the Open File button, drop onto the window or the app icon, command-line arguments; `--demo` opens built-in sample data.
 
 ## Keyboard shortcuts
@@ -152,7 +152,7 @@ bash scripts/bundle_macos.sh                                     # → target/ma
 | `src/app.rs` | Main view: title bar with window buttons, tab bar, toolbar, virtual table, scrollbars, resizable / editable preview panel, status bar, menus and dialogs |
 | `src/document.rs` | Per-tab state: view order, row cache, filter / sort, hidden columns, column widths, undo / redo, switching to the new mapping after save |
 | `src/input.rs` | Text input (IME, selection, clipboard); `multiline()` mode with soft wrap and scrolling |
-| `src/settings.rs` | User settings (UI language), defaulting to the system language |
+| `src/settings.rs` | User settings (UI language, dark / light theme), defaulting to the system; stored in `RustCSV/settings.ini` under the OS app-config directory |
 | `src/theme.rs` / `src/icons.rs` | Dark / light palettes and layout constants; embedded Lucide icons and logo |
 | `core/src/lib.rs` (`rustcsv-core`) | Data layer: mmap + chunked row index, zero-copy field parsing, edit overlay, parallel search / filter / sort, byte-preserving save, encoding / delimiter detection, i18n, sample data, unit tests |
 | `assets/` | Logo source and icons (`icon.ico` embedded via `build.rs`, `icon.icns` and `macos/Info.plist` for the app bundle) |
