@@ -105,6 +105,11 @@ impl TextInput {
         }
     }
 
+    pub fn set_placeholder(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.placeholder = text.to_string().into();
+        cx.notify();
+    }
+
     /// 切换为多行文本区。
     pub fn multiline(mut self) -> Self {
         self.multiline = true;

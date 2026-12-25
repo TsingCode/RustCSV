@@ -15,6 +15,48 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering as AtOrd};
 use std::sync::Arc;
 
+// ============================================================
+// 界面语言
+// ============================================================
+
+/// 界面语言（简体中文 / English）。全局开关，界面与数据层共用。
+pub mod i18n {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static EN: AtomicBool = AtomicBool::new(false);
+
+    pub fn is_en() -> bool {
+        EN.load(Ordering::Relaxed)
+    }
+
+    pub fn set_en(en: bool) {
+        EN.store(en, Ordering::Relaxed);
+    }
+
+    /// 按当前语言二选一。
+    pub fn t(zh: &'static str, en: &'static str) -> &'static str {
+        if is_en() {
+            en
+        } else {
+            zh
+        }
+    }
+}
+
+/// 双语 format!：\`tf!("{} 行", "{} rows", n)\`，两种语言的参数相同。
+#[macro_export]
+macro_rules! tf {
+    ($zh:literal, $en:literal $(, $arg:expr)* $(,)?) => {
+        if $crate::i18n::is_en() {
+            format!($en $(, $arg)*)
+        } else {
+            format!($zh $(, $arg)*)
+        }
+    };
+}
+
+use i18n::t;
+
 /// 单元格覆盖层：原始行号 → (列号 → 新值)。
 pub type Edits = BTreeMap<u32, BTreeMap<u32, String>>;
 
@@ -485,7 +527,7 @@ fn is_blank(b: &[u8]) -> bool {
 fn scan_chunk(all: &[u8], start: usize, end: usize, delim: u8) -> Result<IndexChunk, String> {
     let body = &all[start..end];
     if body.len() > u32::MAX as usize {
-        return Err("存在超过 4GB 的单条记录，无法建立索引".into());
+        return Err(t("存在超过 4GB 的单条记录，无法建立索引", "A single record exceeds 4 GB; cannot build the row index").into());
     }
     let mut rel: Vec<u32> = Vec::with_capacity(body.len() / 96 + 16);
     let (mut in_q, mut row_start, mut fields, mut max_fields) = (false, 0usize, 1usize, 0usize);
@@ -550,11 +592,11 @@ fn stream_with(path: &Path, tx: &async_channel::Sender<LoadEvent>, first: usize,
     };
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     if file_len == 0 {
-        return fail("文件为空".into());
+        return fail(t("文件为空", "The file is empty").into());
     }
     let map = match unsafe { memmap2::Mmap::map(&file) } {
         Ok(m) => Arc::new(m),
-        Err(e) => return fail(format!("无法映射文件：{e:#}")),
+        Err(e) => return fail(tf!("无法映射文件：{e:#}", "Cannot map the file: {e:#}")),
     };
     drop(file);
     let all: &[u8] = &map;
@@ -575,20 +617,20 @@ fn stream_with(path: &Path, tx: &async_channel::Sender<LoadEvent>, first: usize,
         hstart += 1;
     }
     if hstart >= all.len() {
-        return fail("文件为空".into());
+        return fail(t("文件为空", "The file is empty").into());
     }
     let hend = record_end(all, hstart);
     let mut headers = parse_row(&all[hstart..hend], delim, gb);
     let mut body_start = hend;
     // 只有一行：它是唯一的数据行，表头用占位列名
     if !all[hend..].iter().any(|&c| c != b'\r' && c != b'\n') {
-        headers = (1..=headers.len().max(1)).map(|i| format!("列{i}")).collect();
+        headers = (1..=headers.len().max(1)).map(|i| tf!("列{i}", "Column {i}")).collect();
         body_start = hstart;
     }
     let name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "未命名.csv".into());
+        .unwrap_or_else(|| t("未命名.csv", "untitled.csv").into());
     let mut widths = measure_columns(&headers, &[]);
     let meta = CsvData {
         path: Some(path.to_path_buf()),
@@ -768,7 +810,7 @@ fn load_blocking_with(path: &Path, first: usize, per: usize) -> anyhow::Result<C
             LoadEvent::Failed(e) => anyhow::bail!(e),
         }
     }
-    data.ok_or_else(|| anyhow::anyhow!("没有数据"))
+    data.ok_or_else(|| anyhow::anyhow!(t("没有数据", "No data")))
 }
 
 fn push_widths(widths: &mut Vec<f32>, n_cols: usize, rows: &[Vec<String>]) {
@@ -867,7 +909,31 @@ fn sniff_delimiter(text: &str) -> char {
 /// 示例数据：客服会话记录（与设计稿一致），用于 `--demo`。
 pub fn demo_data() -> Arc<CsvData> {
     let t0 = std::time::Instant::now();
-    const QA: [(&str, &str); 22] = [
+    const QA_EN: [(&str, &str); 22] = [
+        ("How do I change my phone number?", "Hi, you can change it under Account Settings."),
+        ("My order still says awaiting shipment", "We found your order; it will ship this afternoon."),
+        ("Request a refund", "Open the order details page, tap Request Refund and enter a reason."),
+        ("What are the membership benefits?", "Members get exclusive discounts, free shipping and priority support."),
+        ("My coupon doesn't work", "Please check that the coupon is still valid and the minimum spend is met."),
+        ("How do I track my package?", "You can see live tracking on the My Orders page."),
+        ("I forgot my password", "Tap Forgot Password on the sign-in page to reset it."),
+        ("Can I get an invoice?", "Sure, please provide your invoice title and tax ID."),
+        ("The item is defective", "Sorry for the trouble. Please upload photos of the problem."),
+        ("How do I cancel auto-renewal?", "Go to the Member Center and turn it off under Renewal Settings."),
+        ("Points redemption rules", "Every 100 points are worth $1. See the Points Store for details."),
+        ("Change shipping address", "Please send the new address and we'll verify it for you."),
+        ("Can I withdraw my balance?", "Currently the account balance can only be spent on the platform."),
+        ("Paid but the order didn't update", "Please wait a moment and refresh the order page. Contact us if it persists."),
+        ("How do I contact support?", "You can reach us via live chat or our service hotline."),
+        ("Who pays for return shipping?", "The seller covers return shipping for defective items."),
+        ("How do I redeem a gift card?", "Open your profile, choose Gift Cards and enter the code."),
+        ("Sign-in says account is unusual", "For your security, please complete identity verification first."),
+        ("I need a missing item resent", "Please provide your order number and the missing item."),
+        ("When will it be back in stock?", "Restock is expected next week; you can set a reminder."),
+        ("Which payment methods are supported?", "We support WeChat Pay, Alipay and bank cards."),
+        ("When does my membership expire?", "Check your membership validity in the Member Center."),
+    ];
+    const QA_ZH: [(&str, &str); 22] = [
         ("如何修改绑定手机号？", "您好，请前往「账号设置」中修改绑定手机号。"),
         ("订单一直显示待发货", "已为您查询到订单，预计今天下午发出。"),
         ("申请退款", "请在订单详情页点击「申请退款」并填写原因。"),
@@ -891,9 +957,15 @@ pub fn demo_data() -> Arc<CsvData> {
         ("支持哪些支付方式", "目前支持微信支付、支付宝以及银行卡支付。"),
         ("会员到期时间查询", "请在会员中心查看您的会员有效期。"),
     ];
-    let channels = ["Web", "iOS", "Android", "微信小程序", "Web", "Android", "iOS", "Web", "微信小程序", "iOS", "Android"];
-    let statuses = ["已解决", "已解决", "处理中", "已解决", "待跟进", "已解决", "已解决", "处理中", "已解决"];
-    let headers: Vec<String> = ["会话 ID", "会话时间", "来源渠道", "用户提问", "首轮回复", "会话状态", "响应时长"]
+    let en = i18n::is_en();
+    let qa = if en { QA_EN } else { QA_ZH };
+    let mini = t("微信小程序", "WeChat Mini Program");
+    let (done, doing, todo) = (t("已解决", "Resolved"), t("处理中", "In Progress"), t("待跟进", "Pending"));
+    let channels = ["Web", "iOS", "Android", mini, "Web", "Android", "iOS", "Web", mini, "iOS", "Android"];
+    let statuses = [done, done, doing, done, todo, done, done, doing, done];
+    let headers_zh = ["会话 ID", "会话时间", "来源渠道", "用户提问", "首轮回复", "会话状态", "响应时长"];
+    let headers_en = ["Session ID", "Time", "Channel", "Question", "First Reply", "Status", "Response Time"];
+    let headers: Vec<String> = (if en { headers_en } else { headers_zh })
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -916,19 +988,23 @@ pub fn demo_data() -> Arc<CsvData> {
             format!("20260908{id}"),
             time,
             channels[i % channels.len()].to_string(),
-            QA[i % QA.len()].0.to_string(),
-            QA[i % QA.len()].1.to_string(),
+            qa[i % qa.len()].0.to_string(),
+            qa[i % qa.len()].1.to_string(),
             statuses[i % statuses.len()].to_string(),
             format!("{:.1} s", 0.3 + (((i * 17 + 9) % 29) as f64) / 10.0),
         ]);
     }
-    let col_widths = vec![206.0, 196.0, 140.0, 210.0, 270.0, 138.0, 136.0];
+    let col_widths = if en {
+        vec![206.0, 196.0, 190.0, 290.0, 420.0, 138.0, 150.0]
+    } else {
+        vec![206.0, 196.0, 140.0, 210.0, 270.0, 138.0, 136.0]
+    };
     // 估算等价 CSV 体积（UTF-8 字节 + 分隔符 + 换行），用于状态栏展示。
     let mut est: u64 = headers.iter().map(|h| h.len() as u64 + 1).sum::<u64>() + 1;
     for row in &rows {
         est += row.iter().map(|c| c.len() as u64 + 1).sum::<u64>() + 1;
     }
-    let mut data = CsvData::from_rows(None, "客服会话记录.csv".into(), headers, rows);
+    let mut data = CsvData::from_rows(None, t("客服会话记录.csv", "support_sessions.csv").into(), headers, rows);
     data.col_widths = col_widths;
     data.file_len = est;
     data.parse_ms = t0.elapsed().as_millis();
@@ -1425,7 +1501,7 @@ pub fn copy_text(
         let row = data.row(raw);
         line(&mut out, &mut cols.iter().map(|c| row.get(*c).map(String::as_str).unwrap_or("")));
         if out.len() > max_bytes {
-            return Err(format!("内容超过 {} MB，请缩小选区", max_bytes >> 20));
+            return Err(tf!("内容超过 {} MB，请缩小选区", "Content exceeds {} MB; please select a smaller range", max_bytes >> 20));
         }
     }
     // 去掉末尾换行：粘贴到单行输入框时不多出空行
@@ -1576,10 +1652,10 @@ fn trailing_eol(b: &[u8]) -> &[u8] {
 /// 未修改的行从映射区整段拷贝（保留原编码、换行符与空行），修改过的行按原编码重新序列化。
 pub fn save_csv(data: &CsvData) -> anyhow::Result<Saved> {
     let Some(path) = data.path.as_ref() else {
-        anyhow::bail!("示例数据不支持保存");
+        anyhow::bail!(t("示例数据不支持保存", "Sample data cannot be saved"));
     };
     let Source::Map { map, index } = &data.source else {
-        anyhow::bail!("该数据不支持保存");
+        anyhow::bail!(t("该数据不支持保存", "This data cannot be saved"));
     };
     let all: &[u8] = map;
     let tmp = path.with_extension("csv.tmp");
@@ -1631,7 +1707,7 @@ pub fn save_csv(data: &CsvData) -> anyhow::Result<Saved> {
             }
         }
         if pos - new_base > u32::MAX as u64 {
-            anyhow::bail!("保存后单块超过 4GB");
+            anyhow::bail!(t("保存后单块超过 4GB", "A chunk exceeds 4 GB after saving"));
         }
         new_index.push(Arc::new(IndexChunk { base: new_base, end: pos, rel: Arc::new(rel), max_fields: chunk.max_fields }));
         release(map, chunk.base as usize, chunk.end as usize);
@@ -1647,7 +1723,7 @@ pub fn save_csv(data: &CsvData) -> anyhow::Result<Saved> {
     std::fs::rename(&tmp, path)?;
     let f = std::fs::File::open(path)?;
     let new_map = Arc::new(unsafe { memmap2::Mmap::map(&f)? });
-    anyhow::ensure!(new_map.len() as u64 == pos, "保存后文件长度不一致");
+    anyhow::ensure!(new_map.len() as u64 == pos, "{}", t("保存后文件长度不一致", "File length mismatch after saving"));
     Ok(Saved { map: new_map, index: new_index, file_len: pos })
 }
 
@@ -1942,6 +2018,13 @@ mod tests {
         let (t, cut) = detail_text("你好", 5);
         assert_eq!(t, "你好");
         assert!(!cut);
+    }
+
+    #[test]
+    fn tf_macro_switches_language() {
+        let n = 3;
+        assert_eq!(tf!("{n} 行", "{n} rows"), "3 行");
+        assert_eq!(tf!("{} 列", "{} cols", 2), "2 列");
     }
 
     #[test]

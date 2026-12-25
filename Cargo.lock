@@ -4260,6 +4260,7 @@ dependencies = [
  "gpui-platform-gpui-unofficial",
  "gpui-unofficial",
  "rustcsv-core",
+ "sys-locale",
  "unicode-segmentation",
 ]
 

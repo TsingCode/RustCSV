@@ -6,6 +6,7 @@ use rustcsv_core as data;
 mod document;
 mod icons;
 mod input;
+mod settings;
 mod theme;
 
 fn main() {

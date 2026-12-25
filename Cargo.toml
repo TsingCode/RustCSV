@@ -20,6 +20,8 @@ gpui_platform = { package = "gpui-platform-gpui-unofficial", version = "1.30.2",
 anyhow = "1"
 unicode-segmentation = "1"
 async-channel = "2.5"
+# 首次启动时按系统语言选择中文 / 英文界面
+sys-locale = "0.3"
 
 [features]
 # macOS：运行时编译 Metal 着色器（没有完整 Xcode、只有命令行工具时使用）
