@@ -6,7 +6,7 @@
 
 <p align="center">
   A local viewer and editor for huge CSV files, built with <b>Rust + GPUI</b><br>
-  <b>~6 MB</b> · <b>first screen in milliseconds</b>, a 5 GB file fully loaded in ~2 s · files stay on your computer, nothing is uploaded
+  <b>~6 MB</b> · <b>first screen in milliseconds</b>, a 5 GB file fully loaded in ~1.6 s · files stay on your computer, nothing is uploaded
 </p>
 
 <p align="center">
@@ -46,17 +46,18 @@ The interface follows your system language (Chinese or English). Switch any time
 
 ## Compared with common tools
 
-Measured on the same computer with the same files (not estimates). RustCSV opens a 5 GB file in about 2 seconds using under 400 MB of memory; Excel only loads the first ~1.05 million rows, and VS Code refuses to display the file or crashes when it runs out of memory.
+Measured on the same computer with the same files (not estimates). RustCSV opens a 5 GB file in about 1.6–2 seconds using under 400 MB of memory; Excel only loads the first ~1.05 million rows, and VS Code refuses to display the file or crashes when it runs out of memory.
 
 | Test file | RustCSV | Microsoft Excel | VS Code |
 |---|---|---|---|
 | 1M rows / 117 MB | **1.3 s · 178 MB** | 20.5 s · 459 MB | 10.2 s · 1.5 GB |
 | 8.7M rows / 1 GB | **0.9 s · 225 MB** | 25.2 s · 478 MB; "This data set is too large for the Excel grid", only the first 1,048,576 rows (~12%) are loaded | 19.2 s · 3.1 GB; shown as plain text with highlighting and folding turned off |
 | 43.5M rows / 5 GB | **2.0 s · 384 MB** | 24.2 s · 491 MB; same warning, only the first 1,048,576 rows (~2.4%) are loaded | Refuses to display by default; when forced, **crashes out of memory** after 37 s (peak 4.7 GB) |
-| [Public sample](#download-the-sample-file): 500K rows / 5 GB, JSON cells up to 45K characters | **2.5 s · 188 MB** | **300 s · 16 GB**, window "Not Responding" for ~56 s; still reports the data was not fully loaded | Refuses to display by default |
+| [Public sample](#download-the-sample-file): 500K rows / 5 GB, JSON cells up to 45K characters | **1.6 s · 188 MB** | **300 s · 16 GB**, window "Not Responding" for ~56 s; still reports the data was not fully loaded | Refuses to display by default |
 
 - Values are "open time · peak memory". Open time = from launching the app until the data is shown and the CPU is idle again. Peak memory = private bytes (the "Commit size" in Task Manager), summed over the whole process tree for multi-process apps.
 - Excel is limited to 1,048,576 rows per sheet and 32,767 characters per cell; anything beyond is not shown. All Excel results were measured on a machine with 80 GB of RAM. On the last file Excel peaked at 16 GB — more than a typical 16 GB computer has available, which is why it often just freezes there.
+- For the public sample, "1.6 s" is the file loading time shown in RustCSV's status bar ("Opened in 1612 ms"); measured from launching the app as defined above, it is about 2.0 s.
 - RustCSV's numbers include the UI itself (~100 MB). Data is read from disk on demand, so memory does not grow linearly with file size.
 
 <details>
@@ -83,7 +84,7 @@ To compare for yourself, download the sample used in the last row above (entirel
 
 **Fast, with a tiny memory footprint**
 
-- **Huge files open instantly**: memory mapping plus a multi-threaded row index — first screen in ~0.3 s and a 5 GB file fully loaded in ~2 s; virtual scrolling stays smooth with tens of millions of rows.
+- **Huge files open instantly**: memory mapping plus a multi-threaded row index — first screen in ~0.3 s and a 5 GB file fully loaded in ~1.6 s; virtual scrolling stays smooth with tens of millions of rows.
 - **Memory barely grows with file size**: cells are not loaded into memory, only a 4-byte position per row; a 5 GB file takes just 100–400 MB.
 - **Search / filter / sort the whole table**: parallel scanning on all cores, results in ~0.5–1.2 s on a 5 GB file; numbers sort by value (natural sort).
 
