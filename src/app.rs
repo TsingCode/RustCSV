@@ -344,6 +344,14 @@ impl CsvViewer {
         self.zoom as f32 / 100.0
     }
 
+    /// 行号列宽度：按当前行数的位数自适应（行号到 8、9 位时固定 58px 放不下会换行错位），
+    /// 至少 NUM_W。随缩放一起变化。
+    fn num_w(&self) -> f32 {
+        let digits = self.active_tab().map(|t| t.doc.order.len()).unwrap_or(0).max(1).ilog10() as f32 + 1.0;
+        let text_w = digits * 7.6 * self.scale() + 22.0;
+        NUM_W.max(text_w)
+    }
+
     fn modal_input_text(&self, cx: &App) -> String {
         self.modal_input.read(cx).text().to_string()
     }
@@ -776,7 +784,7 @@ impl CsvViewer {
             .iter()
             .map(|c| tab.doc.base_width(*c) * self.scale())
             .sum();
-        let max_x = (content_w + NUM_W - vw).max(0.0);
+        let max_x = (content_w + self.num_w() - vw).max(0.0);
         let max_y = (content_h - vh).max(0.0);
         (b.origin.x.as_f32(), b.origin.y.as_f32(), vw, vh, max_x, max_y)
     }
@@ -911,7 +919,7 @@ impl CsvViewer {
         let top = vp.origin.y.as_f32();
         let yy = y.clamp(top, top + vp.size.height.as_f32() - 1.0) - top - off.y.as_f32();
         let row = ((yy / self.row_h()).floor().max(0.0) as usize).min(n - 1);
-        let xx = x - NUM_W - off.x.as_f32();
+        let xx = x - self.num_w() - off.x.as_f32();
         let scale = self.scale();
         let mut acc = 0.0;
         let mut pos = vis.len() - 1;
@@ -953,12 +961,9 @@ impl CsvViewer {
         match mode {
             DragSel::Cells => self.extend_to(row, vis[pos], cx),
             DragSel::Rows => {
-                if tab.selected != Some((row, vis[0])) {
-                    if let Some(tab) = self.active_tab_mut() {
-                        tab.selected = Some((row, vis[0]));
-                    }
-                    cx.notify();
-                }
+                // 拖动行号：以按下那一行为起点，把选区延伸到当前行（之前只改了活动角，选区塌成一行）
+                let _ = (tab, vis);
+                self.select_rows(row, true, cx);
             }
         }
     }
@@ -1264,8 +1269,8 @@ impl CsvViewer {
             let mut nx = left;
             if x0 < left {
                 nx = x0;
-            } else if x1 > left + vw - NUM_W - SB_W {
-                nx = x1 - (vw - NUM_W - SB_W);
+            } else if x1 > left + vw - self.num_w() - SB_W {
+                nx = x1 - (vw - self.num_w() - SB_W);
             }
             if (nx - left).abs() > 0.5 {
                 base.set_offset(point(-px(nx), off.y));
@@ -1601,6 +1606,129 @@ fn mac_drag(d: gpui::Stateful<Div>) -> gpui::Stateful<Div> {
             window.start_window_move();
         }
     })
+}
+
+/// 行号列：一次自绘所有可见行的底色、边框与行号，保证与表格行严格对齐。
+struct RowNumbers {
+    p: Palette,
+    oy: f32,
+    row_h: f32,
+    vh: f32,
+    n: usize,
+    selected_row: Option<usize>,
+    rows_in: Option<(usize, usize)>,
+    text_size: f32,
+}
+
+struct RowNumbersPrepaint {
+    lines: Vec<(gpui::ShapedLine, f32, f32)>,
+    /// 第一可见行的顶部偏移（相对容器顶部），之后每行依次加 row_h。
+    /// 不能直接算 ix * row_h：行号上千万时 ix * row_h 是 5 亿量级，f32 只能精确到 32 的倍数，
+    /// 行号就会挤成几行、与表格错位（表格列表内部按 f64 计算行位置）。
+    first_top: f32,
+    row_h: f32,
+    p: Palette,
+    first: usize,
+    last: usize,
+}
+
+impl gpui::Element for RowNumbers {
+    type RequestLayoutState = ();
+    type PrepaintState = RowNumbersPrepaint;
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        let mut style = gpui::Style::default();
+        style.size.width = gpui::relative(1.).into();
+        style.size.height = gpui::relative(1.).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<Pixels>,
+        _request_layout: &mut (),
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> RowNumbersPrepaint {
+        let first = ((-self.oy) / self.row_h).floor().max(0.0) as usize;
+        let last = (((-self.oy) + self.vh) / self.row_h).ceil().min(self.n as f32) as usize;
+        let first_top = (first as f64 * self.row_h as f64 + self.oy as f64) as f32;
+        let style = window.text_style();
+        let font = style.font();
+        let font_size = px(self.text_size);
+        let w = bounds.size.width.as_f32();
+        let mut lines = Vec::with_capacity(last.saturating_sub(first));
+        for ix in first..last {
+            let is_cur = self.selected_row == Some(ix)
+                || matches!(self.rows_in, Some((r0, r1)) if ix >= r0 && ix <= r1);
+            let color = if is_cur { self.p.accent } else { self.p.muted };
+            let text = SharedString::from((ix + 1).to_string());
+            let run = gpui::TextRun {
+                len: text.len(),
+                font: font.clone(),
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line = window.text_system().shape_line(text, font_size, &[run], None);
+            let x = (w - line.width.as_f32()) / 2.0;
+            lines.push((line, x, first_top + (ix - first) as f32 * self.row_h));
+        }
+        RowNumbersPrepaint { lines, first_top, row_h: self.row_h, p: self.p, first, last }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<Pixels>,
+        _request_layout: &mut (),
+        prepaint: &mut RowNumbersPrepaint,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let p = prepaint.p;
+        let lh = px(prepaint.row_h);
+        let line_h = window.line_height();
+        for ix in prepaint.first..prepaint.last {
+            let is_cur = self.selected_row == Some(ix)
+                || matches!(self.rows_in, Some((r0, r1)) if ix >= r0 && ix <= r1);
+            let top = bounds.top() + px(prepaint.first_top + (ix - prepaint.first) as f32 * prepaint.row_h);
+            let cell = gpui::Bounds::new(point(bounds.left(), top), size(bounds.size.width, lh));
+            window.paint_quad(gpui::fill(cell, if is_cur { p.sel_head } else { p.chrome }));
+            // 行底分隔线 1px（与表格行边框同色）
+            window.paint_quad(gpui::fill(
+                gpui::Bounds::new(point(bounds.left(), top + lh - px(1.)), size(bounds.size.width, px(1.))),
+                p.line,
+            ));
+        }
+        // 右侧分隔线
+        window.paint_quad(gpui::fill(
+            gpui::Bounds::new(point(bounds.right() - px(1.), bounds.top()), size(px(1.), bounds.size.height)),
+            p.line,
+        ));
+        for (line, x, top) in std::mem::take(&mut prepaint.lines) {
+            let y = bounds.top() + px(top) + (lh - line_h) / 2.0;
+            let _ = line.paint(point(bounds.left() + px(x), y), line_h, gpui::TextAlign::Left, None, window, cx);
+        }
+    }
 }
 
 /// 切换深 / 浅主题，立即生效并记住选择（下次启动沿用）。
@@ -2431,7 +2559,8 @@ impl CsvViewer {
         let cols = tab.doc.visible_cols();
         let widths: Vec<f32> = cols.iter().map(|c| tab.doc.base_width(*c) * scale).collect();
         let content_w: f32 = widths.iter().sum::<f32>();
-        let row_w: f32 = (content_w + NUM_W).max(vw - SB_W);
+        let num_w = self.num_w();
+        let row_w: f32 = (content_w + num_w).max(vw - SB_W);
         let offset = tab.scroll.0.borrow().base_handle.offset();
         let h_off = offset.x.as_f32();
         let tab_id = tab.id;
@@ -2452,7 +2581,7 @@ impl CsvViewer {
         let mut header_cells = div()
             .absolute()
             .top_0()
-            .left(px(NUM_W + h_off))
+            .left(px(num_w + h_off))
             .flex()
             .h(px(GRID_HEAD_H));
         for (i, col) in cols.iter().enumerate() {
@@ -2741,7 +2870,7 @@ impl CsvViewer {
                             .absolute()
                             .top_0()
                             .left_0()
-                            .w(px(NUM_W))
+                            .w(px(num_w))
                             .h_full()
                             .flex()
                             .items_center()
@@ -2765,7 +2894,7 @@ impl CsvViewer {
                             .flex()
                             .flex_1()
                             .min_h_0()
-                            .pl(px(NUM_W))
+                            .pl(px(num_w))
                             .child(list)
                             .child(self.render_row_numbers(&p, row_h, cx)),
                     )
@@ -2796,75 +2925,65 @@ impl CsvViewer {
         let vh = tab.viewport.get().map(|b| b.size.height.as_f32()).unwrap_or(0.0);
         let n = tab.doc.order.len();
         let oy = offset.y.as_f32();
-        let first = ((-oy) / row_h).floor().max(0.0) as usize;
-        let last = (((-oy) + vh) / row_h).ceil().min(n as f32) as usize;
         let selected_row = tab.selected.map(|(r, _)| r);
         let vis = tab.doc.visible_cols();
         let rows_in = sel_rect(tab, &vis).map(|(r0, r1, _, _)| (r0, r1));
-        let ox = offset.x.as_f32();
-        let mut col = div()
+        let num_w = self.num_w();
+        let text_size = 12.7 * self.scale();
+        // 鼠标事件的 y 是窗口坐标，换算成相对行号列顶部的偏移
+        let top = tab.viewport.get().map(|b| b.origin.y.as_f32()).unwrap_or(0.0);
+        let row_at = move |y: f32| -> Option<usize> {
+            let i = ((y - top + oy) / row_h).floor();
+            (i >= 0.0).then_some(i as usize).filter(|&i| i < n)
+        };
+        // 整列由一个元素自绘：逐行绝对定位的子元素在 GPUI 里会丢边框，导致行号与表格错位
+        div()
+            .id("row-numbers")
             .absolute()
             .top_0()
-            .left(px(ox))
-            .w(px(NUM_W))
+            .left(px(offset.x.as_f32()))
+            .w(px(num_w))
             .h(px(vh.max(0.0)))
-            .overflow_hidden();
-        for ix in first..last {
-            let top = ix as f32 * row_h + oy;
-            let is_cur = selected_row == Some(ix) || matches!(rows_in, Some((r0, r1)) if ix >= r0 && ix <= r1);
-            col = col.child(
-                div()
-                    .id(SharedString::from(format!("rn-{ix}")))
-                    .absolute()
-                    .left_0()
-                    .top(px(top))
-                    .w(px(NUM_W))
-                    .h(px(row_h))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(if is_cur { p.sel_head } else { p.chrome })
-                    .border_b_1()
-                    .border_r_1()
-                    .border_color(p.line)
-                    .text_size(px(12.7 * self.scale()))
-                    .text_color(if is_cur { p.accent } else { p.muted })
-                    .when(is_cur, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .cursor_pointer()
-                    // 点行号选中整行，Shift+点击 / 拖动选中多行
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
-                            cx.stop_propagation();
-                            if this.editing.is_some() {
-                                this.commit_edit(w, cx);
-                            }
-                            this.select_rows(ix, ev.modifiers.shift, cx);
-                            if !ev.modifiers.shift {
-                                this.drag_sel = Some(DragSel::Rows);
-                            }
-                            this.focus_root(w, cx);
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
-                            cx.stop_propagation();
-                            let inside = this.active_tab().and_then(|t| {
-                                let vis = t.doc.visible_cols();
-                                sel_rect(t, &vis).map(|(r0, r1, _, _)| ix >= r0 && ix <= r1)
-                            });
-                            if inside != Some(true) {
-                                this.select_rows(ix, false, cx);
-                            }
-                            let c = this.active_tab().and_then(|t| t.selected.map(|(_, c)| c)).unwrap_or(0);
-                            this.open_cell_menu(ix, c, ev.position.x.as_f32(), ev.position.y.as_f32(), w, cx);
-                        }),
-                    )
-                    .child((ix + 1).to_string()),
-            );
-        }
-        col.into_any_element()
+            .overflow_hidden()
+            .cursor_pointer()
+            .child(RowNumbers { p, oy, row_h, vh, n, selected_row, rows_in, text_size })
+            // 点行号选中整行，Shift+点击 / 拖动选中多行
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    let Some(ix) = row_at(ev.position.y.as_f32()) else {
+                        return;
+                    };
+                    if this.editing.is_some() {
+                        this.commit_edit(w, cx);
+                    }
+                    this.select_rows(ix, ev.modifiers.shift, cx);
+                    if !ev.modifiers.shift {
+                        this.drag_sel = Some(DragSel::Rows);
+                    }
+                    this.focus_root(w, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    let Some(ix) = row_at(ev.position.y.as_f32()) else {
+                        return;
+                    };
+                    let inside = this.active_tab().and_then(|t| {
+                        let vis = t.doc.visible_cols();
+                        sel_rect(t, &vis).map(|(r0, r1, _, _)| ix >= r0 && ix <= r1)
+                    });
+                    if inside != Some(true) {
+                        this.select_rows(ix, false, cx);
+                    }
+                    let c = this.active_tab().and_then(|t| t.selected.map(|(_, c)| c)).unwrap_or(0);
+                    this.open_cell_menu(ix, c, ev.position.x.as_f32(), ev.position.y.as_f32(), w, cx);
+                }),
+            )
+            .into_any_element()
     }
 
     fn render_scrollbars(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3968,6 +4087,41 @@ impl CsvViewer {
                 ] {
                     card = card.child(div().mb(px(10.)).child(line));
                 }
+                // GitHub 链接：打开仓库 / 查看最新版本下载
+                let link = |id: &'static str, icon: &'static str, label: String, url: &'static str| {
+                    btn_base(p, false)
+                        .id(id)
+                        .gap(px(6.))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(p.border)
+                        .text_size(px(13.))
+                        .text_color(p.accent)
+                        .child(icon_colored(icon, 15., p.accent))
+                        .child(label)
+                        .on_click(cx.listener(move |_this, _ev: &ClickEvent, _w, cx| cx.open_url(url)))
+                };
+                card = card.child(
+                    div()
+                        .mt(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(link(
+                            "about-github",
+                            "external",
+                            t("GitHub 仓库", "GitHub Repository").to_string(),
+                            "https://github.com/TsingCode/RustCSV",
+                        ))
+                        .child(link(
+                            "about-releases",
+                            "download",
+                            t("下载新版本", "Download Latest").to_string(),
+                            "https://github.com/TsingCode/RustCSV/releases/latest",
+                        )),
+                );
             }
             Dialog::Filter { col, .. } => {
                 let cols: Vec<usize> = self.active_tab().map(|t| t.doc.visible_cols()).unwrap_or_default();

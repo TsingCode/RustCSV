@@ -94,6 +94,7 @@ To compare for yourself, download the sample used in the last row above (entirel
 - **Multi-select with stats**: drag, Shift+click, whole rows / columns / select all; the status bar shows count, sum, average, min and max live.
 - **Copy & paste that just works**: copied ranges paste straight into Excel, Google Sheets, WPS and others as a table; you can also copy with headers or as a Markdown table.
 - **Context menu**: copy, paste, clear, filter by the current value, sort by column, select row / column, hide column.
+- **About dialog**: "Help → About RustCSV" has buttons for the GitHub repository and Download Latest, opened in your default browser.
 - **Friendly with long text**: multi-line cells show an "N lines" badge; the resizable preview panel shows the full content, and in Edit mode you edit right there.
 
 **Safe editing**
@@ -174,7 +175,7 @@ bash scripts/bundle_macos.sh                                     # → target/ma
 
 - Don't truncate or rewrite a file with another program while RustCSV has it open (a general limitation of memory mapping). RustCSV's own save writes a temporary file and then replaces the original, so it isn't affected.
 - Sorting builds a key (up to 256 characters) for each row involved, so memory and time grow with the row count when sorting hundreds of millions of rows.
-- A single record can't exceed 4 GB. On Windows, saving relies on replacing a file that is still mapped (Windows 10 and later).
+- The row-number column widens automatically for huge row counts; a single record can't exceed 4 GB. On Windows, saving relies on replacing a file that is still mapped (Windows 10 and later).
 
 ## License & credits
 
