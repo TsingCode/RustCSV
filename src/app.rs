@@ -28,7 +28,7 @@ use crate::theme::*;
 
 actions!(
     rustcsv,
-    [OpenFile, Escape, SaveFile, ToggleEditMode, FocusSearch, Undo, Redo, Quit, ToggleLanguage]
+    [OpenFile, Escape, SaveFile, SaveAs, ToggleEditMode, FocusSearch, Undo, Redo, Quit, ToggleLanguage]
 );
 
 const MOD: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
@@ -95,13 +95,27 @@ enum Popup {
     Tabs,
     /// 单元格右键菜单
     Cell,
+    /// 行号右键菜单：显示行号（显示顺序）
+    Row(usize),
 }
 
 /// 拖动选择的方式
 #[derive(Clone, Copy, PartialEq)]
 enum DragSel {
     Cells,
-    Rows,
+}
+
+/// 按住行号拖动排序的状态。
+#[derive(Clone, Copy)]
+struct RowDrag {
+    tab: u64,
+    /// 被拖动的显示行号
+    from: usize,
+    start_y: f32,
+    /// 插入位置（0..=n，表示插到第 g 行之前）
+    target: usize,
+    /// 是否已超过阈值进入拖动
+    active: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -219,6 +233,9 @@ pub struct CsvViewer {
     sb_drag: Option<SbDrag>,
     col_resize: Option<ColResize>,
     editing: Option<Editing>,
+    row_drag: Option<RowDrag>,
+    /// 行菜单里「插入 N 行」的数量输入
+    row_count_inputs: [Entity<TextInput>; 2],
     drop_hover: bool,
     /// 弹层锚点（窗口坐标）
     popup_pos: (f32, f32),
@@ -252,6 +269,23 @@ impl CsvViewer {
             TextInput::new(t("搜索表格内容…", "Search the table…"), "", cx).with_font_size(13.0, 20.0)
         });
         let modal_input = cx.new(|cx| TextInput::new(t("包含以下内容", "Contains…"), "", cx));
+        let row_count_inputs = [
+            cx.new(|cx| TextInput::new("1", "1", cx).with_font_size(13.0, 18.0)),
+            cx.new(|cx| TextInput::new("1", "1", cx).with_font_size(13.0, 18.0)),
+        ];
+        // 在数量框里按 Enter：直接插入（0 = 上方，1 = 下方）
+        for (k, input) in row_count_inputs.iter().enumerate() {
+            cx.subscribe(input, move |this, _input, ev: &TextInputEvent, cx| {
+                if matches!(ev, TextInputEvent::Submit) && matches!(this.popup, Some(Popup::Row(_))) {
+                    this.popup = None;
+                    let n = this.row_count(k, cx);
+                    this.insert_rows_relative(k == 0, n, cx);
+                    this.pending_focus = true;
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         cx.subscribe(&modal_input, |this, _input, ev: &TextInputEvent, cx| {
             if matches!(ev, TextInputEvent::Submit) {
                 if let Some(Dialog::Filter { .. }) = this.dialog.clone() {
@@ -295,6 +329,8 @@ impl CsvViewer {
             sb_drag: None,
             col_resize: None,
             editing: None,
+            row_drag: None,
+            row_count_inputs,
             drop_hover: false,
             popup_pos: (0.0, 0.0),
             modal_input,
@@ -692,20 +728,32 @@ impl CsvViewer {
             self.revert_panel(cx);
             return;
         }
-        if let Some(tab) = self.active_tab_mut() {
+        let changed = self.active_tab_mut().map(|tab| {
             if tab.doc.undo() {
                 tab.doc.save_ms = None;
-                cx.notify();
+                true
+            } else {
+                false
             }
+        });
+        if changed == Some(true) {
+            self.recompute(cx);
+            cx.notify();
         }
     }
 
     fn redo(&mut self, cx: &mut Context<Self>) {
-        if let Some(tab) = self.active_tab_mut() {
+        let changed = self.active_tab_mut().map(|tab| {
             if tab.doc.redo() {
                 tab.doc.save_ms = None;
-                cx.notify();
+                true
+            } else {
+                false
             }
+        });
+        if changed == Some(true) {
+            self.recompute(cx);
+            cx.notify();
         }
     }
 
@@ -719,11 +767,67 @@ impl CsvViewer {
         }
     }
 
+    /// 另存为：弹出系统保存对话框，写成一个新文件，原文件保持不动；保存后当前标签页切到新文件。
+    fn save_as_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            self.commit_edit(window, cx);
+        }
+        self.commit_panel(cx);
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.saving || tab.loading.is_some() {
+            return;
+        }
+        let tab_id = tab.id;
+        let name = tab.doc.data.name.clone();
+        let (dir, suggested) = match tab.doc.data.path.as_ref().and_then(|p| p.parent()) {
+            Some(dir) if !dir.as_os_str().is_empty() => {
+                let stem = PathBuf::from(&name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "untitled".into());
+                (dir.to_path_buf(), tf!("{stem} - 副本.csv", "{stem} - copy.csv"))
+            }
+            _ => {
+                let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                (dir, "untitled.csv".to_string())
+            }
+        };
+        let receiver = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            let path = match receiver.await {
+                Ok(Ok(Some(p))) => p,
+                Ok(Ok(None)) => return Ok(()),
+                Ok(Err(e)) => {
+                    this.update(cx, |this, cx| this.toast(tf!("保存对话框失败：{e:#}", "Save dialog failed: {e:#}"), cx))?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    this.update(cx, |this, cx| this.toast(tf!("保存对话框失败：{e}", "Save dialog failed: {e}"), cx))?;
+                    return Ok(());
+                }
+            };
+            this.update(cx, |this, cx| {
+                this.save_tab_to(tab_id, Some(path), cx);
+                cx.notify();
+            })?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
+    }
+
     fn save_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        self.save_tab_to(tab_id, None, cx);
+    }
+
+    /// 保存标签页：target 为 None 时覆盖原文件，Some(path) 时另存到该路径。
+    fn save_tab_to(&mut self, tab_id: u64, target: Option<PathBuf>, cx: &mut Context<Self>) {
         let Some(tab) = self.tab_mut(tab_id) else {
             return;
         };
-        if tab.doc.data.path.is_none() || tab.saving || tab.loading.is_some() {
+        if tab.saving || tab.loading.is_some() {
+            tab.close_after_save = false;
+            return;
+        }
+        if target.is_none() && tab.doc.data.path.is_none() {
             tab.close_after_save = false;
             return;
         }
@@ -731,9 +835,14 @@ impl CsvViewer {
         let data = tab.doc.data.clone();
         let cursor_at_save = tab.doc.cursor;
         cx.notify();
+        let is_save_as = target.is_some();
         let task = cx.background_spawn(async move {
             let t0 = std::time::Instant::now();
-            match data::save_csv(&data) {
+            let res = match &target {
+                Some(p) => data::save_csv_as(&data, p),
+                None => data::save_csv(&data),
+            };
+            match res {
                 Ok(saved) => Ok((saved, data.edits.clone(), t0.elapsed().as_millis())),
                 Err(e) => Err(format!("{e:#}")),
             }
@@ -742,13 +851,30 @@ impl CsvViewer {
             let result = task.await;
             this.update(cx, |this, cx| {
                 let mut close = false;
+                let mut saved_name: Option<String> = None;
+                let mut reset_view = false;
                 if let Some(tab) = this.tab_mut(tab_id) {
                     tab.saving = false;
                     match result {
                         Ok((saved, snapshot, ms)) => {
+                            let structural = saved.structural;
+                            let path = saved.path.clone();
                             // 切换到新文件的映射；保存过程中新做的修改继续保留
                             tab.doc.apply_saved(saved, &snapshot, cursor_at_save);
                             tab.doc.save_ms = Some(ms);
+                            if is_save_as {
+                                // 另存为：标签页跟随新文件
+                                let d = Arc::make_mut(&mut tab.doc.data);
+                                d.path = Some(path.clone());
+                                d.name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                                saved_name = Some(d.name.clone());
+                            }
+                            if structural {
+                                // 结构已写入文件：选择 / 搜索框跟随重置后的视图
+                                tab.selected = None;
+                                tab.anchor = None;
+                                reset_view = true;
+                            }
                             close = tab.close_after_save;
                         }
                         // 保存失败：不关闭，错误显示在状态栏
@@ -756,10 +882,90 @@ impl CsvViewer {
                     }
                     tab.close_after_save = false;
                 }
+                if reset_view {
+                    this.editing = None;
+                    this.panel = None;
+                    this.drag_sel = None;
+                    this.row_drag = None;
+                    let input = this.search_input.clone();
+                    input.update(cx, |i, cx| i.set_text("", cx));
+                }
+                if let Some(name) = saved_name {
+                    this.toast(tf!("已另存为 {name}", "Saved as {name}"), cx);
+                }
                 if close {
                     this.close_tab(tab_id, cx);
                 }
                 cx.notify();
+            })?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// 导出筛选结果：把当前视图里可见的行（按当前顺序）和可见的列写成一个新的 CSV 文件。
+    fn export_filtered(&mut self, cx: &mut Context<Self>) {
+        if self.editing.is_some() {
+            self.editing = None;
+        }
+        self.commit_panel(cx);
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let tab_id = tab.id;
+        let name = tab.doc.data.name.clone();
+        let (dir, suggested) = match tab.doc.data.path.as_ref().and_then(|p| p.parent()) {
+            Some(dir) if !dir.as_os_str().is_empty() => {
+                let stem = PathBuf::from(&name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "untitled".into());
+                (dir.to_path_buf(), tf!("{stem} - 筛选结果.csv", "{stem} - filtered.csv"))
+            }
+            _ => {
+                let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                (dir, t("筛选结果.csv", "filtered.csv").to_string())
+            }
+        };
+        let receiver = cx.prompt_for_new_path(&dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            let path = match receiver.await {
+                Ok(Ok(Some(p))) => p,
+                Ok(Ok(None)) => return Ok(()),
+                Ok(Err(e)) => {
+                    this.update(cx, |this, cx| this.toast(tf!("保存对话框失败：{e:#}", "Save dialog failed: {e:#}"), cx))?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    this.update(cx, |this, cx| this.toast(tf!("保存对话框失败：{e}", "Save dialog failed: {e}"), cx))?;
+                    return Ok(());
+                }
+            };
+            // 取点击时刻的视图快照：可见行（行 id）与可见列（列 id）
+            let snap = this.update(cx, |this, _| {
+                let tab = this.tabs.iter().find(|t| t.id == tab_id)?;
+                let cols = tab.doc.visible_cols();
+                let n = tab.doc.order.len();
+                let mut rows = Vec::with_capacity(n);
+                for i in 0..n {
+                    if let Some(li) = tab.doc.order.get(i) {
+                        if let Some(id) = tab.doc.row_id(li) {
+                            rows.push(id);
+                        }
+                    }
+                }
+                Some((tab.doc.data.clone(), cols, rows))
+            })?;
+            let Some((data, cols, rows)) = snap else {
+                return Ok(());
+            };
+            let n_rows = rows.len();
+            let cols: Vec<u32> = cols.iter().map(|c| *c as u32).collect();
+            let task = cx.background_spawn(async move { data::export_csv(&data, &path, &rows, &cols) });
+            let res = task.await;
+            this.update(cx, |this, cx| match res {
+                Ok(bytes) => this.toast(
+                    tf!("已导出 {} 行 · {:.1} MB", "Exported {} rows · {:.1} MB", fmt_num(n_rows), bytes as f64 / 1048576.0),
+                    cx,
+                ),
+                Err(e) => this.toast(tf!("导出失败：{e:#}", "Export failed: {e:#}"), cx),
             })?;
             Ok::<_, anyhow::Error>(())
         })
@@ -886,6 +1092,37 @@ impl CsvViewer {
         self.set_range((n - 1, *vis.last().unwrap()), (0, vis[0]), cx);
     }
 
+    /// 点击行号：选中该行中有数据的全部列（首尾非空列之间的连续区域）；整行为空时选中第一列。
+    fn select_row_data(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let vis = tab.doc.visible_cols();
+        if vis.is_empty() {
+            return;
+        }
+        // row 是显示行号（筛选 / 排序 / 隐藏行后与逻辑行号不同）
+        let Some(li) = tab.doc.order.get(row) else {
+            return;
+        };
+        let cells = tab.doc.row(li);
+        let mut first: Option<usize> = None;
+        let mut last: Option<usize> = None;
+        for (p, col) in vis.iter().enumerate() {
+            let v = cells.get(*col).map(|s| !s.is_empty()).unwrap_or(false);
+            if v {
+                if first.is_none() {
+                    first = Some(p);
+                }
+                last = Some(p);
+            }
+        }
+        match (first, last) {
+            (Some(p0), Some(p1)) => self.set_range((row, vis[p1]), (row, vis[p0]), cx),
+            _ => self.set_range((row, vis[0]), (row, vis[0]), cx),
+        }
+    }
+
     /// 选中整行；extend 时从已有选区的起始行延伸到 row。
     fn select_rows(&mut self, row: usize, extend: bool, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab() else {
@@ -958,14 +1195,243 @@ impl CsvViewer {
             return;
         };
         let vis = tab.doc.visible_cols();
-        match mode {
-            DragSel::Cells => self.extend_to(row, vis[pos], cx),
-            DragSel::Rows => {
-                // 拖动行号：以按下那一行为起点，把选区延伸到当前行（之前只改了活动角，选区塌成一行）
-                let _ = (tab, vis);
-                self.select_rows(row, true, cx);
+        let _ = mode;
+        self.extend_to(row, vis[pos], cx);
+    }
+
+    // ---- 行号右键菜单 / 拖动排序 --------------------------------------
+
+    /// 右键行号：点在选区外则先选中该行，再弹出菜单。
+    fn open_row_menu(&mut self, row: usize, x: f32, y: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let inside = self.active_tab().and_then(|t| {
+            let vis = t.doc.visible_cols();
+            sel_rect(t, &vis).map(|(r0, r1, _, _)| row >= r0 && row <= r1)
+        });
+        if inside != Some(true) {
+            self.select_rows(row, false, cx);
+        }
+        let vw = window.viewport_size().width.as_f32();
+        let vh = window.viewport_size().height.as_f32();
+        const W: f32 = 280.0;
+        const H: f32 = 360.0;
+        let px_x = if x + W + 8.0 > vw { x - W } else { x }.clamp(8.0, (vw - W - 8.0).max(8.0));
+        let px_y = if y + H + 8.0 > vh { (vh - H - 8.0).max(8.0) } else { y };
+        self.popup_pos = (px_x, px_y);
+        for input in self.row_count_inputs.clone() {
+            input.update(cx, |i, cx| i.set_text("1", cx));
+        }
+        self.popup = Some(Popup::Row(row));
+        cx.notify();
+    }
+
+    /// 行菜单里的插入数量（1..=1000，非法输入按 1）。
+    fn row_count(&self, k: usize, cx: &App) -> usize {
+        self.row_count_inputs[k]
+            .read(cx)
+            .text()
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(1)
+            .clamp(1, 1000)
+    }
+
+    /// 在当前选中行区域的上方 / 下方插入 n 个空行（结构修改，可撤销）。
+    fn insert_rows_relative(&mut self, above: bool, n: usize, cx: &mut Context<Self>) {
+        self.commit_panel(cx);
+        self.editing = None;
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let vis = tab.doc.visible_cols();
+        let Some((r0, r1, _, _)) = sel_rect(tab, &vis) else {
+            return;
+        };
+        let at_display = if above { r0 } else { r1 + 1 };
+        let n_rows = tab.doc.order.len();
+        // 显示位置 → 逻辑插入点
+        let at_logical = if at_display >= n_rows {
+            // 插到最后一行之后：取最后一个显示行的逻辑位置 + 1
+            tab.doc.order.get(n_rows.saturating_sub(1)).map(|l| l + 1).unwrap_or(0)
+        } else {
+            tab.doc.order.get(at_display).unwrap_or(0)
+        };
+        let first = {
+            let tab = self.active_tab_mut().unwrap();
+            let at = tab.doc.insert_rows(at_logical, n);
+            tab.doc.save_ms = None;
+            at
+        };
+        // 新行在选择上：选中第一行新行的第一列并滚动到可见
+        if !self.active_tab().map(|t| t.doc.is_view_modified()).unwrap_or(true) {
+            let vis = self.active_tab().map(|t| t.doc.visible_cols()).unwrap_or_default();
+            if let Some(&c0) = vis.first() {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.selected = Some((first, c0));
+                    tab.anchor = None;
+                    tab.scroll.scroll_to_item(first, ScrollStrategy::Nearest);
+                }
             }
         }
+        self.recompute(cx);
+        self.toast(tf!("已插入 {} 行", "Inserted {} row(s)", n), cx);
+    }
+
+    /// 删除选中行区域内的行。
+    fn delete_selected_rows(&mut self, cx: &mut Context<Self>) {
+        self.commit_panel(cx);
+        self.editing = None;
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let vis = tab.doc.visible_cols();
+        let Some((r0, r1, _, _)) = sel_rect(tab, &vis) else {
+            return;
+        };
+        let logical: Vec<usize> = (r0..=r1).filter_map(|d| tab.doc.order.get(d)).collect();
+        let n = logical.len();
+        if n == 0 {
+            return;
+        }
+        if let Some(tab) = self.active_tab_mut() {
+            tab.doc.delete_rows(&logical);
+            tab.doc.save_ms = None;
+            tab.selected = None;
+            tab.anchor = None;
+        }
+        self.panel = None;
+        self.recompute(cx);
+        self.toast(tf!("已删除 {} 行", "Deleted {} row(s)", n), cx);
+    }
+
+    /// 隐藏选中行（只影响显示，不写入文件）。
+    fn hide_selected_rows(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let vis = tab.doc.visible_cols();
+        let Some((r0, r1, _, _)) = sel_rect(tab, &vis) else {
+            return;
+        };
+        let ids: Vec<u32> = (r0..=r1).filter_map(|d| tab.doc.order.get(d).and_then(|li| tab.doc.row_id(li))).collect();
+        let n = ids.len();
+        if n == 0 {
+            return;
+        }
+        if let Some(tab) = self.active_tab_mut() {
+            tab.doc.hide_rows(&ids);
+            tab.selected = None;
+            tab.anchor = None;
+        }
+        self.panel = None;
+        self.toast(tf!("已隐藏 {} 行（可在行菜单中恢复）", "Hid {} row(s) — restore from the row menu", n), cx);
+        cx.notify();
+    }
+
+    /// 恢复全部隐藏行。
+    fn unhide_all_rows(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        if !tab.doc.unhide_rows() {
+            return;
+        }
+        if !tab.doc.is_view_modified() {
+            tab.doc.order = tab.doc.plain_order();
+        }
+        self.recompute(cx);
+        cx.notify();
+    }
+
+    /// 开始按住行号拖动：鼠标移动超过阈值后才进入拖动状态。
+    fn on_row_drag_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(mut rd) = self.row_drag else {
+            return;
+        };
+        let (x, y) = (ev.position.x.as_f32(), ev.position.y.as_f32());
+        if !rd.active {
+            if (y - rd.start_y).abs() < 4.0 {
+                return;
+            }
+            // 有筛选 / 排序 / 隐藏行时不能拖动排序
+            let blocked = self
+                .tabs
+                .iter()
+                .find(|t| t.id == rd.tab)
+                .map(|t| t.doc.is_view_modified())
+                .unwrap_or(true);
+            if blocked {
+                self.row_drag = None;
+                self.toast(t("请先清除筛选、排序并显示全部行后再拖动排序", "Clear filters, sorting and hidden rows before reordering"), cx);
+                return;
+            }
+            rd.active = true;
+        }
+        let Some(tab) = self.tabs.iter().find(|t| t.id == rd.tab) else {
+            return;
+        };
+        let n = tab.doc.order.len();
+        let row_h = self.row_h();
+        let Some(vp) = tab.viewport.get() else {
+            return;
+        };
+        let top = vp.origin.y.as_f32();
+        let bottom = top + vp.size.height.as_f32();
+        // 靠近上下边缘时自动滚动
+        let step = if y > bottom - row_h * 0.5 {
+            row_h
+        } else if y < top + row_h * 0.5 {
+            -row_h
+        } else {
+            0.0
+        };
+        let oy = if step != 0.0 {
+            let (_, _, _, _, _, max_y) = self.scroll_metrics();
+            let base = tab.scroll.0.borrow().base_handle.clone();
+            let off = base.offset();
+            let ny = (off.y.as_f32() + step).clamp(-max_y, 0.0);
+            base.set_offset(point(off.x, px(ny)));
+            ny
+        } else {
+            tab.scroll.0.borrow().base_handle.offset().y.as_f32()
+        };
+        let _ = x;
+        let g = (((y - top - oy) / row_h).round() as isize).clamp(0, n as isize) as usize;
+        rd.target = g;
+        self.row_drag = Some(rd);
+        cx.notify();
+    }
+
+    /// 松开鼠标：把行移动到目标位置（一步撤销）。
+    fn finish_row_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(rd) = self.row_drag.take() else {
+            return;
+        };
+        if !rd.active {
+            return;
+        }
+        self.commit_panel(cx);
+        self.panel = None;
+        let Some(tab) = self.tabs.iter().find(|t| t.id == rd.tab) else {
+            return;
+        };
+        let n = tab.doc.order.len();
+        let g = rd.target.min(n);
+        let to = if g > rd.from { g - 1 } else { g };
+        if to == rd.from {
+            cx.notify();
+            return;
+        }
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == rd.tab) else {
+            return;
+        };
+        if tab.doc.move_row(rd.from, to) {
+            tab.doc.save_ms = None;
+            tab.selected = Some((to, tab.doc.visible_cols().first().copied().unwrap_or(0)));
+            tab.anchor = None;
+            tab.scroll.scroll_to_item(to, ScrollStrategy::Nearest);
+            self.toast(tf!("已将第 {} 行移到第 {} 行", "Moved row {} to {}", rd.from + 1, to + 1), cx);
+        }
+        cx.notify();
     }
 
     // ---- 复制 / 粘贴 / 清空 -----------------------------------------
@@ -1017,7 +1483,7 @@ impl CsvViewer {
             self.toast(t("正在复制…", "Copying…"), cx);
         }
         let task = cx.background_spawn(async move {
-            let raws = (r0..=r1).filter_map(|i| order.get(i));
+            let raws = (r0..=r1).filter_map(|i| order.get(i)).filter_map(|li| data.row_id(li)).map(|id| id as usize);
             let res = data::copy_text(&data, raws, &cols, headers.as_deref(), kind == CopyKind::Markdown, COPY_MAX_BYTES);
             if nr > 20_000 {
                 data.release_all();
@@ -1190,7 +1656,8 @@ impl CsvViewer {
             let st = cx
                 .background_spawn(async move {
                     let (r0, r1) = k2.rows;
-                    let st = data::range_stats(&data, (r0..=r1).filter_map(|i| order.get(i)), &k2.cols);
+                    let raws = (r0..=r1).filter_map(|i| order.get(i)).filter_map(|li| data.row_id(li)).map(|id| id as usize);
+                    let st = data::range_stats(&data, raws, &k2.cols);
                     if r1 - r0 > 20_000 {
                         data.release_all();
                     }
@@ -1286,6 +1753,7 @@ impl CsvViewer {
         let mod_key = if cfg!(target_os = "macos") { m.platform } else { m.control };
         let key = ks.key.as_str();
         let search_focused = self.search_input.read(cx).focus_handle.is_focused(window);
+        let count_focused = self.row_count_inputs.iter().any(|i| i.read(cx).focus_handle.is_focused(window));
         let editing_focused = self
             .editing
             .as_ref()
@@ -1360,7 +1828,7 @@ impl CsvViewer {
             cx.stop_propagation();
             return;
         }
-        if search_focused || editing_focused || panel_focused || self.dialog.is_some() {
+        if search_focused || editing_focused || panel_focused || count_focused || self.dialog.is_some() {
             return;
         }
         if mod_key && key.eq_ignore_ascii_case("a") {
@@ -1618,6 +2086,8 @@ struct RowNumbers {
     selected_row: Option<usize>,
     rows_in: Option<(usize, usize)>,
     text_size: f32,
+    /// 正在被拖动排序的行（显示行号）
+    drag_from: Option<usize>,
 }
 
 struct RowNumbersPrepaint {
@@ -1712,7 +2182,14 @@ impl gpui::Element for RowNumbers {
                 || matches!(self.rows_in, Some((r0, r1)) if ix >= r0 && ix <= r1);
             let top = bounds.top() + px(prepaint.first_top + (ix - prepaint.first) as f32 * prepaint.row_h);
             let cell = gpui::Bounds::new(point(bounds.left(), top), size(bounds.size.width, lh));
-            window.paint_quad(gpui::fill(cell, if is_cur { p.sel_head } else { p.chrome }));
+            let bg = if self.drag_from == Some(ix) {
+                p.tint
+            } else if is_cur {
+                p.sel_head
+            } else {
+                p.chrome
+            };
+            window.paint_quad(gpui::fill(cell, bg));
             // 行底分隔线 1px（与表格行边框同色）
             window.paint_quad(gpui::fill(
                 gpui::Bounds::new(point(bounds.left(), top + lh - px(1.)), size(bounds.size.width, px(1.))),
@@ -1864,6 +2341,7 @@ impl Render for CsvViewer {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &OpenFile, _w, cx| this.open_file_dialog(cx)))
             .on_action(cx.listener(|this, _: &SaveFile, w, cx| this.save_file(w, cx)))
+            .on_action(cx.listener(|this, _: &SaveAs, w, cx| this.save_as_dialog(w, cx)))
             .on_action(cx.listener(|this, _: &Undo, _w, cx| this.undo(cx)))
             .on_action(cx.listener(|this, _: &ToggleLanguage, _w, cx| this.toggle_language(cx)))
             // macOS 菜单栏「编辑」里的复制 / 粘贴 / 全选（焦点在输入框时由输入框自己处理）
@@ -1878,6 +2356,13 @@ impl Render for CsvViewer {
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| this.on_key_down(ev, w, cx)))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, w, cx| {
+                if this.row_drag.is_some() {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.on_row_drag_move(ev, cx);
+                        return;
+                    }
+                    this.row_drag = None;
+                }
                 if let Some(mode) = this.drag_sel {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         this.on_drag_select(mode, ev, cx);
@@ -1899,7 +2384,7 @@ impl Render for CsvViewer {
                     let col = resize.col;
                     let w = (resize.start_w + ev.position.x.as_f32() - resize.start_x).max(95.0);
                     if let Some(tab) = this.active_tab_mut() {
-                        tab.doc.widths.insert(col, w);
+                        tab.doc.set_width(col, w);
                     }
                     cx.notify();
                     return;
@@ -1912,6 +2397,10 @@ impl Render for CsvViewer {
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
                 let mut dirty = false;
+                if this.row_drag.is_some() {
+                    this.finish_row_drag(cx);
+                    dirty = true;
+                }
                 if this.sb_drag.take().is_some() {
                     dirty = true;
                 }
@@ -1928,6 +2417,10 @@ impl Render for CsvViewer {
             }))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
                 let mut dirty = false;
+                if this.row_drag.is_some() {
+                    this.finish_row_drag(cx);
+                    dirty = true;
+                }
                 if this.sb_drag.take().is_some() {
                     dirty = true;
                 }
@@ -2186,6 +2679,8 @@ impl CsvViewer {
             let pw = match popup {
                 Popup::Columns => 230.0,
                 Popup::Tabs => 300.0,
+                Popup::Head(_) => 240.0,
+                Popup::Row(_) => 280.0,
                 _ => POPUP_W,
             };
             let px_x = if right_align { x.min(w - pw - 8.0) } else { x }.clamp(8.0, (w - pw - 8.0).max(8.0));
@@ -2362,7 +2857,7 @@ impl CsvViewer {
 
     fn render_toolbar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.active_tab();
-        let (has_filter, has_sort, can_undo, can_redo, editable, dirty, saving, has_doc) = match tab {
+        let (has_filter, has_sort, can_undo, can_redo, editable, dirty, saving, has_doc, filtered) = match tab {
             Some(t) => (
                 !t.doc.filter_text.trim().is_empty(),
                 t.doc.is_sorted(),
@@ -2372,8 +2867,9 @@ impl CsvViewer {
                 t.doc.is_dirty(),
                 t.saving,
                 true,
+                t.doc.is_filtered(),
             ),
-            None => (false, false, false, false, self.edit_mode, false, false, false),
+            None => (false, false, false, false, self.edit_mode, false, false, false, false),
         };
         let filter_label = if has_filter { t("筛选 · 1", "Filter · 1") } else { t("筛选", "Filter") };
 
@@ -2449,7 +2945,19 @@ impl CsvViewer {
                         let pos = ev.position();
                         this.toggle_popup(Popup::Columns, pos.x.as_f32() - 8.0, pos.y.as_f32() + 6.0, false, w, cx);
                     })),
-            );
+            )
+            .when(has_doc && filtered, |d| {
+                d.child(
+                    btn_base(p, false)
+                        .id("tb-export")
+                        .border_1()
+                        .border_color(p.accent)
+                        .text_color(p.accent)
+                        .child(icon_colored("download", 16., p.accent))
+                        .child(div().text_size(px(14.)).child(t("导出筛选结果", "Export Filtered")))
+                        .on_click(cx.listener(|this, _ev: &ClickEvent, _w, cx| this.export_filtered(cx))),
+                )
+            });
 
         let right = div()
             .ml_auto()
@@ -2491,6 +2999,21 @@ impl CsvViewer {
             )
             .child(
                 disabled(
+                    btn_base(p, false)
+                        .id("tb-save-as")
+                        .px(px(10.))
+                        .py(px(7.))
+                        .ml(px(12.))
+                        .border_1()
+                        .border_color(p.border)
+                        .child(icon_colored("copy", 15., p.text))
+                        .child(div().text_size(px(14.)).child(t("另存为", "Save As"))),
+                    !has_doc || saving || tab.map(|t| t.loading.is_some()).unwrap_or(false),
+                )
+                .on_click(cx.listener(|this, _ev: &ClickEvent, w, cx| this.save_as_dialog(w, cx))),
+            )
+            .child(
+                disabled(
                     div()
                         .id("tb-save")
                         .flex()
@@ -2498,7 +3021,7 @@ impl CsvViewer {
                         .gap(px(8.))
                         .px(px(14.))
                         .py(px(7.))
-                        .ml(px(12.))
+                        .ml(px(6.))
                         .rounded(px(6.))
                         .bg(p.head)
                         .border_1()
@@ -2683,7 +3206,8 @@ impl CsvViewer {
                         let in_range = matches!(sel_area, Some((r0, r1, p0, p1)) if ix >= r0 && ix <= r1 && i >= p0 && i <= p1);
                         let is_editing = matches!(&editing, Some((r, c, _)) if *r == raw && *c == col);
                         let raw_text = row.get(col).map(String::as_str).unwrap_or("");
-                        let is_dirty = dirty_cells.contains(&(raw, col));
+                        let raw_id = tab.doc.row_id(raw).unwrap_or(0) as usize;
+                        let is_dirty = dirty_cells.contains(&(raw_id, col));
                         let cell = if is_editing {
                             let input = editing.as_ref().unwrap().2.clone();
                             div()
@@ -2916,6 +3440,7 @@ impl CsvViewer {
     }
 
     /// 固定在左侧的行号列：随滚动偏移每帧重算可见范围。
+    /// 左键点击选中该行有数据的列；按住拖动可上下排序；Shift+点击选中多行；右键弹出行菜单。
     fn render_row_numbers(&self, p: &Palette, row_h: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(tab) = self.active_tab() else {
             return div().into_any_element();
@@ -2930,14 +3455,16 @@ impl CsvViewer {
         let rows_in = sel_rect(tab, &vis).map(|(r0, r1, _, _)| (r0, r1));
         let num_w = self.num_w();
         let text_size = 12.7 * self.scale();
+        let tab_id = tab.id;
         // 鼠标事件的 y 是窗口坐标，换算成相对行号列顶部的偏移
         let top = tab.viewport.get().map(|b| b.origin.y.as_f32()).unwrap_or(0.0);
         let row_at = move |y: f32| -> Option<usize> {
             let i = ((y - top + oy) / row_h).floor();
             (i >= 0.0).then_some(i as usize).filter(|&i| i < n)
         };
+        let dragging = self.row_drag.filter(|rd| rd.active && rd.tab == tab_id);
         // 整列由一个元素自绘：逐行绝对定位的子元素在 GPUI 里会丢边框，导致行号与表格错位
-        div()
+        let col = div()
             .id("row-numbers")
             .absolute()
             .top_0()
@@ -2945,22 +3472,25 @@ impl CsvViewer {
             .w(px(num_w))
             .h(px(vh.max(0.0)))
             .overflow_hidden()
-            .cursor_pointer()
-            .child(RowNumbers { p, oy, row_h, vh, n, selected_row, rows_in, text_size })
-            // 点行号选中整行，Shift+点击 / 拖动选中多行
+            .cursor(if dragging.is_some() { CursorStyle::ClosedHand } else { CursorStyle::PointingHand })
+            .child(RowNumbers { p, oy, row_h, vh, n, selected_row, rows_in, text_size, drag_from: dragging.map(|d| d.from) })
+            // 左键：点击选中该行有数据的列；按住上下拖动则排序；Shift+点击 / 拖动选中多行
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
                     cx.stop_propagation();
-                    let Some(ix) = row_at(ev.position.y.as_f32()) else {
+                    let y = ev.position.y.as_f32();
+                    let Some(ix) = row_at(y) else {
                         return;
                     };
                     if this.editing.is_some() {
                         this.commit_edit(w, cx);
                     }
-                    this.select_rows(ix, ev.modifiers.shift, cx);
-                    if !ev.modifiers.shift {
-                        this.drag_sel = Some(DragSel::Rows);
+                    if ev.modifiers.shift {
+                        this.select_rows(ix, true, cx);
+                    } else {
+                        this.select_row_data(ix, cx);
+                        this.row_drag = Some(RowDrag { tab: tab_id, from: ix, start_y: y, target: ix, active: false });
                     }
                     this.focus_root(w, cx);
                 }),
@@ -2972,18 +3502,25 @@ impl CsvViewer {
                     let Some(ix) = row_at(ev.position.y.as_f32()) else {
                         return;
                     };
-                    let inside = this.active_tab().and_then(|t| {
-                        let vis = t.doc.visible_cols();
-                        sel_rect(t, &vis).map(|(r0, r1, _, _)| ix >= r0 && ix <= r1)
-                    });
-                    if inside != Some(true) {
-                        this.select_rows(ix, false, cx);
-                    }
-                    let c = this.active_tab().and_then(|t| t.selected.map(|(_, c)| c)).unwrap_or(0);
-                    this.open_cell_menu(ix, c, ev.position.x.as_f32(), ev.position.y.as_f32(), w, cx);
+                    this.open_row_menu(ix, ev.position.x.as_f32(), ev.position.y.as_f32(), w, cx);
                 }),
-            )
-            .into_any_element()
+            );
+        // 拖动排序的插入指示线
+        let mut wrap = div().absolute().top_0().left_0().w(px(num_w)).h(px(vh.max(0.0)));
+        if let Some(rd) = dragging {
+            let y = oy + rd.target as f32 * row_h;
+            wrap = wrap.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(y - 1.5))
+                    .h(px(3.))
+                    .rounded(px(2.))
+                    .bg(p.accent),
+            );
+        }
+        wrap.child(col).into_any_element()
     }
 
     fn render_scrollbars(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3492,7 +4029,9 @@ impl CsvViewer {
             Popup::File => {
                 items = items
                     .child(self.menu_item(p, t("打开文件…", "Open File…"), Some(format!("{MOD} O")), true, cx, |this, _w, cx| this.open_file_dialog(cx)))
-                    .child(self.menu_item(p, t("保存副本", "Save"), Some(format!("{MOD} S")), self.active_tab().is_some(), cx, |this, w, cx| this.save_file(w, cx)))
+                    .child(self.menu_item(p, t("保存", "Save"), Some(format!("{MOD} S")), self.active_tab().is_some(), cx, |this, w, cx| this.save_file(w, cx)))
+                    .child(self.menu_item(p, t("另存为…", "Save As…"), Some(format!("Shift {MOD} S")), self.active_tab().is_some(), cx, |this, w, cx| this.save_as_dialog(w, cx)))
+                    .child(self.menu_item(p, t("导出筛选结果…", "Export Filtered…"), None, self.active_tab().map(|t| t.doc.is_filtered()).unwrap_or(false), cx, |this, _w, cx| this.export_filtered(cx)))
                     .child(self.menu_item(p, t("文件信息", "File Info"), None, self.active_tab().is_some(), cx, |this, _w, cx| this.open_dialog(Dialog::Info, cx)));
             }
             Popup::Edit => {
@@ -3544,19 +4083,19 @@ impl CsvViewer {
             Popup::Columns => {
                 width = 230.0;
                 let tab = self.active_tab();
-                let hidden = tab.map(|t| t.doc.hidden.clone()).unwrap_or_default();
-                let n_cols = tab.map(|t| t.doc.n_cols()).unwrap_or(0);
-                let visible_count = n_cols.saturating_sub(hidden.len());
-                let labels: Vec<String> = (0..n_cols).map(|c| tab.map(|t| t.doc.label(c)).unwrap_or_default()).collect();
+                let cols: Vec<usize> = tab.map(|t| t.doc.all_cols()).unwrap_or_default();
+                let visible_count = tab.map(|t| t.doc.visible_cols().len()).unwrap_or(0);
+                let labels: Vec<String> = cols.iter().map(|c| tab.map(|t| t.doc.label(*c)).unwrap_or_default()).collect();
                 let mut list = div().id("cols-list").flex().flex_col().max_h(px(360.)).overflow_y_scroll();
-                list = list.child(self.menu_item(p, t("显示全部列", "Show All Columns"), None, !hidden.is_empty(), cx, |this, _w, cx| {
+                list = list.child(self.menu_item(p, t("显示全部列", "Show All Columns"), None, tab.map(|t| !t.doc.hidden.is_empty()).unwrap_or(false), cx, |this, _w, cx| {
                     if let Some(tab) = this.active_tab_mut() {
                         tab.doc.hidden.clear();
                     }
                     cx.notify();
                 }));
-                for (col, label) in labels.iter().enumerate() {
-                    let is_hidden = hidden.contains(&col);
+                for (ix, &col) in cols.iter().enumerate() {
+                    let label = &labels[ix];
+                    let is_hidden = tab.map(|t| t.doc.is_col_hidden(col)).unwrap_or(false);
                     let off = !is_hidden && visible_count <= 1;
                     let mut item = btn_base(p, false)
                         .id(SharedString::from(format!("col-{col}")))
@@ -3576,14 +4115,13 @@ impl CsvViewer {
                     } else {
                         item = item.on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| {
                             if let Some(tab) = this.active_tab_mut() {
-                                if !tab.doc.hidden.remove(&col) {
-                                    let visible = tab.doc.visible_cols().len();
-                                    if visible > 1 {
-                                        tab.doc.hidden.insert(col);
-                                        if let Some((r, c)) = tab.selected {
-                                            if c == col {
-                                                tab.selected = Some((r, tab.doc.visible_cols()[0]));
-                                            }
+                                if tab.doc.is_col_hidden(col) {
+                                    tab.doc.hidden.remove(&(col as u32));
+                                } else if tab.doc.visible_cols().len() > 1 {
+                                    tab.doc.hide_col(col);
+                                    if let Some((r, c)) = tab.selected {
+                                        if c == col {
+                                            tab.selected = Some((r, tab.doc.visible_cols()[0]));
                                         }
                                     }
                                 }
@@ -3739,7 +4277,7 @@ impl CsvViewer {
                     .child(self.menu_item(p, t("隐藏此列", "Hide Column"), None, can_hide, cx, move |this, _w, cx| {
                         if let Some(tab) = this.active_tab_mut() {
                             if tab.doc.visible_cols().len() > 1 {
-                                tab.doc.hidden.insert(col);
+                                tab.doc.hide_col(col);
                                 tab.anchor = None;
                                 if let Some((r, c)) = tab.selected {
                                     if c == col {
@@ -3752,9 +4290,11 @@ impl CsvViewer {
                     }));
             }
             Popup::Head(col) => {
+                width = 240.0;
                 let tab = self.active_tab();
                 let sorted = tab.map(|t| t.doc.sort_col == Some(col)).unwrap_or(false);
                 let can_hide = tab.map(|t| t.doc.visible_cols().len() > 1).unwrap_or(false);
+                let editable = tab.map(|t| !t.saving && t.loading.is_none()).unwrap_or(false);
                 items = items
                     .child(self.menu_item(p, t("升序排列", "Sort Ascending"), None, true, cx, move |this, _w, cx| this.apply_sort(col, false, cx)))
                     .child(self.menu_item(p, t("降序排列", "Sort Descending"), None, true, cx, move |this, _w, cx| this.apply_sort(col, true, cx)))
@@ -3772,7 +4312,7 @@ impl CsvViewer {
                     .child(self.menu_item(p, t("隐藏此列", "Hide Column"), None, can_hide, cx, move |this, _w, cx| {
                         if let Some(tab) = this.active_tab_mut() {
                             if tab.doc.visible_cols().len() > 1 {
-                                tab.doc.hidden.insert(col);
+                                tab.doc.hide_col(col);
                                 if let Some((r, c)) = tab.selected {
                                     if c == col {
                                         tab.selected = Some((r, tab.doc.visible_cols()[0]));
@@ -3781,7 +4321,109 @@ impl CsvViewer {
                             }
                         }
                         cx.notify();
+                    }))
+                    .child(div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(p.line))
+                    .child(self.menu_item(p, t("在左侧插入列", "Insert Column Left"), None, editable, cx, move |this, _w, cx| {
+                        this.insert_col_relative(col, true, cx)
+                    }))
+                    .child(self.menu_item(p, t("在右侧插入列", "Insert Column Right"), None, editable, cx, move |this, _w, cx| {
+                        this.insert_col_relative(col, false, cx)
+                    }))
+                    .child(self.menu_item(p, t("删除此列", "Delete Column"), None, editable && can_hide, cx, move |this, _w, cx| {
+                        this.delete_col_at(col, cx)
                     }));
+            }
+            Popup::Row(row) => {
+                width = 280.0;
+                let tab = self.active_tab();
+                let vis = tab.map(|t| t.doc.visible_cols()).unwrap_or_default();
+                let rect = tab.and_then(|t| sel_rect(t, &vis));
+                let (r0, r1) = match rect {
+                    Some((r0, r1, _, _)) if row >= r0 && row <= r1 => (r0, r1),
+                    _ => (row, row),
+                };
+                let count = r1 - r0 + 1;
+                let editable = tab.map(|t| !t.saving && t.loading.is_none()).unwrap_or(false);
+                let hidden_rows = tab.map(|t| t.doc.hidden_rows.len()).unwrap_or(0);
+                let divider = || div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(p.line);
+                // 数量框：点击只聚焦输入，不触发插入（阻止事件冒泡到整行按钮）
+                let count_box = |k: usize, input: Entity<TextInput>| {
+                    div()
+                        .id(SharedString::from(format!("row-count-{k}")))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+                        .on_click(|_, _w, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .w(px(52.))
+                                .h(px(28.))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(5.))
+                                .bg(p.bg)
+                                .border_1()
+                                .border_color(p.border)
+                                .cursor(CursorStyle::IBeam)
+                                .child(input),
+                        )
+                        .child(div().text_size(px(13.)).text_color(p.text).child(t("行", "rows")))
+                };
+                let inputs = self.row_count_inputs.clone();
+                let insert_item = |id: &'static str, label: &str, k: usize, cx: &mut Context<Self>| {
+                    let mut d = btn_base(p, false)
+                        .id(id)
+                        .w_full()
+                        .justify_between()
+                        .font_weight(FontWeight::NORMAL)
+                        .child(div().child(label.to_string()))
+                        .child(count_box(k, inputs[k].clone()));
+                    if editable {
+                        d = d.on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| {
+                            cx.stop_propagation();
+                            this.popup = None;
+                            let n = this.row_count(k, cx);
+                            this.insert_rows_relative(k == 0, n, cx);
+                            this.pending_focus = true;
+                            cx.notify();
+                        }));
+                    } else {
+                        d = d.opacity(0.36).cursor(CursorStyle::Arrow);
+                    }
+                    d
+                };
+                items = items
+                    .child(insert_item("row-insert-above", t("在上方插入", "Insert Above"), 0, cx))
+                    .child(insert_item("row-insert-below", t("在下方插入", "Insert Below"), 1, cx))
+                    .child(divider())
+                    .child(self.menu_item(
+                        p,
+                        &if count > 1 { tf!("删除选中的 {count} 行", "Delete {count} Selected Rows") } else { t("删除该行", "Delete Row").to_string() },
+                        None,
+                        editable,
+                        cx,
+                        move |this, _w, cx| this.delete_selected_rows(cx),
+                    ))
+                    .child(self.menu_item(
+                        p,
+                        &if count > 1 { tf!("隐藏选中的 {count} 行", "Hide {count} Selected Rows") } else { t("隐藏该行", "Hide Row").to_string() },
+                        None,
+                        true,
+                        cx,
+                        move |this, _w, cx| this.hide_selected_rows(cx),
+                    ));
+                if hidden_rows > 0 {
+                    items = items.child(self.menu_item(
+                        p,
+                        &tf!("显示隐藏的 {hidden_rows} 行", "Show {hidden_rows} Hidden Row(s)"),
+                        None,
+                        true,
+                        cx,
+                        |this, _w, cx| this.unhide_all_rows(cx),
+                    ));
+                }
             }
         }
 
@@ -3862,6 +4504,61 @@ impl CsvViewer {
         })
     }
 
+    /// 在指定列的左侧或右侧插入一列（结构修改，可撤销）。
+    fn insert_col_relative(&mut self, col: usize, left: bool, cx: &mut Context<Self>) {
+        self.commit_panel(cx);
+        self.editing = None;
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let Some(pos) = tab.doc.data.col_pos(col as u32) else {
+            return;
+        };
+        let at = if left { pos } else { pos + 1 };
+        let n = {
+            let tab = self.active_tab_mut().unwrap();
+            let n = tab.doc.data.layout.added_cols + 1;
+            tab.doc.insert_col(at, tf!("新列 {n}", "New Column {n}"));
+            tab.doc.save_ms = None;
+            n
+        };
+        let _ = n;
+        self.toast(t("已插入 1 列", "Inserted 1 column"), cx);
+        cx.notify();
+    }
+
+    /// 删除列（结构修改，可撤销）。
+    fn delete_col_at(&mut self, col: usize, cx: &mut Context<Self>) {
+        self.commit_panel(cx);
+        self.editing = None;
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let Some(was_pos) = tab.doc.data.col_pos(col as u32) else {
+            return;
+        };
+        if !tab.doc.delete_col(col) {
+            return;
+        }
+        tab.doc.save_ms = None;
+        // 选区若落在被删列（或已被隐藏的列）上，改选到原位置上的列
+        let vis = tab.doc.visible_cols();
+        if let Some((r, c)) = tab.selected {
+            if c == col || !vis.contains(&c) {
+                if let Some(&c0) = vis.get(was_pos.min(vis.len().saturating_sub(1))) {
+                    tab.selected = Some((r, c0));
+                } else {
+                    tab.selected = None;
+                }
+                tab.anchor = None;
+            }
+        }
+        self.panel = None;
+        self.toast(t("已删除 1 列", "Deleted 1 column"), cx);
+        self.recompute(cx);
+        cx.notify();
+    }
+
     fn apply_sort(&mut self, col: usize, desc: bool, cx: &mut Context<Self>) {
         if let Some(tab) = self.active_tab_mut() {
             tab.doc.sort_col = Some(col);
@@ -3920,9 +4617,10 @@ impl CsvViewer {
 
         match dialog {
             Dialog::Shortcuts => {
-                let shortcuts: [(&str, &str); 15] = [
+                let shortcuts: [(&str, &str); 18] = [
                     (t("打开文件", "Open File"), "O"),
                     (t("保存", "Save"), "S"),
+                    (t("另存为", "Save As"), "Shift + S"),
                     (t("搜索", "Search"), "F"),
                     (t("编辑模式", "Edit Mode"), "E"),
                     (t("撤销", "Undo"), "Z"),
@@ -3935,6 +4633,8 @@ impl CsvViewer {
                     (t("清空选区内容", "Clear selection"), "Delete"),
                     (t("移动选中", "Move selection"), t("方向键", "Arrow keys")),
                     (t("编辑选中单元格", "Edit selected cell"), "Enter"),
+                    (t("点行号：选中该行有数据的列", "Click a row number: select its filled cells"), t("单击", "Click")),
+                    (t("调整行顺序", "Reorder rows"), t("拖动行号", "Drag row number")),
                     (t("关闭弹层 / 取消选中", "Close popup / deselect"), "Esc"),
                 ];
                 for (name, key) in shortcuts {
@@ -4005,7 +4705,7 @@ impl CsvViewer {
                 let tab_id = *tab_id;
                 let tab = self.tabs.iter().find(|t| t.id == tab_id);
                 let name = tab.map(|t| t.doc.data.name.clone()).unwrap_or_default();
-                let edits = tab.map(|t| t.doc.edited_cells().len()).unwrap_or(0);
+                let (edits, structural) = tab.map(|t| t.doc.change_summary()).unwrap_or((0, 0));
                 let saving = tab.map(|t| t.saving).unwrap_or(false);
                 let can_save = tab.map(|t| t.doc.data.path.is_some() && t.loading.is_none()).unwrap_or(false);
                 card = card
@@ -4015,10 +4715,17 @@ impl CsvViewer {
                             .text_color(p.bright)
                             .child(tf!("「{name}」有未保存的修改，关闭前要保存吗？", "\"{name}\" has unsaved changes. Save before closing?")),
                     )
-                    .child(div().mb(px(20.)).text_size(px(12.5)).text_color(p.muted).child(if can_save {
-                        tf!("共 {edits} 处单元格修改；不保存将丢失这些修改。", "{edits} cell edit(s) will be lost if you don't save.")
-                    } else {
-                        tf!("共 {edits} 处单元格修改；示例数据无法保存，关闭将丢失这些修改。", "{edits} cell edit(s). Sample data can't be saved, so closing will discard them.")
+                    .child(div().mb(px(20.)).text_size(px(12.5)).text_color(p.muted).child({
+                        let what = if structural > 0 {
+                            tf!("{edits} 处单元格修改、{structural} 步行列结构修改", "{edits} cell edit(s) and {structural} row/column change(s)")
+                        } else {
+                            tf!("{edits} 处单元格修改", "{edits} cell edit(s)")
+                        };
+                        if can_save {
+                            tf!("共 {what}；不保存将丢失这些修改。", "Total: {what}. They will be lost if you don't save.")
+                        } else {
+                            tf!("共 {what}；示例数据无法保存，关闭将丢失这些修改。", "Total: {what}. Sample data can't be saved, so closing will discard them.")
+                        }
                     }))
                     .child(
                         div()
@@ -4082,7 +4789,7 @@ impl CsvViewer {
                 for line in [
                     t("RustCSV · 本地 CSV 大文件查看与编辑工具", "RustCSV · A local viewer and editor for large CSV files"),
                     t("文件仅在本机处理，不会上传到任何服务器。", "Files are processed on this computer and never uploaded anywhere."),
-                    t("双击单元格编辑，拖动表头右缘调整列宽；保存会覆盖原文件，并保留原编码与换行。", "Double-click a cell to edit; drag a header's right edge to resize. Saving overwrites the original file and keeps its encoding and line endings."),
+                    t("双击单元格编辑，拖动表头右缘调整列宽；保存会覆盖原文件并保留原编码与换行，不想覆盖可用「另存为」。", "Double-click a cell to edit; drag a header's right edge to resize. Saving overwrites the original file and keeps its encoding and line endings; use Save As to keep the original."),
                     t("基于 Rust + GPUI 构建。", "Built with Rust + GPUI."),
                 ] {
                     card = card.child(div().mb(px(10.)).child(line));
@@ -4357,6 +5064,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     let mut keys = vec![
         KeyBinding::new(leak(&format!("{m}-o")), OpenFile, Some("RustCSV")),
         KeyBinding::new(leak(&format!("{m}-s")), SaveFile, Some("RustCSV")),
+        KeyBinding::new(leak(&format!("{m}-shift-s")), SaveAs, Some("RustCSV")),
         KeyBinding::new(leak(&format!("{m}-f")), FocusSearch, Some("RustCSV")),
         KeyBinding::new(leak(&format!("{m}-e")), ToggleEditMode, Some("RustCSV")),
         KeyBinding::new(leak(&format!("{m}-z")), Undo, Some("RustCSV")),
@@ -4381,6 +5089,7 @@ fn set_mac_menus(cx: &mut App) {
         Menu::new(t("文件", "File")).items([
             MenuItem::action(t("打开…", "Open…"), OpenFile),
             MenuItem::action(t("保存", "Save"), SaveFile),
+            MenuItem::action(t("另存为…", "Save As…"), SaveAs),
         ]),
         Menu::new(t("编辑", "Edit")).items([
             MenuItem::action(t("撤销", "Undo"), Undo),

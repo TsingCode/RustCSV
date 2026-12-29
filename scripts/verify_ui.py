@@ -87,7 +87,7 @@ try:
     d.up(600, 380); d.shot(os.path.join(out, "07_drag_taller.png"))
     d.down(600, 380); d.up(600, 380); d.down(600, 380); d.up(600, 380)   # 双击手柄恢复默认高度
     # 4) 撤销两次
-    d.click(120, 224); d.click(996, 127); d.click(996, 127)
+    d.click(120, 224); d.click(903, 127); d.click(903, 127)
     d.shot(os.path.join(out, "08_undo.png"))
     # 5) 长文本：滚动 / 上下键 / Home，应用并保存，读回文件校验
     d.click(120, 224, double=True); time.sleep(0.4)

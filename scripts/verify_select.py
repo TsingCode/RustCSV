@@ -77,7 +77,7 @@ try:
     d.click(1245, 127); time.sleep(0.8)
     r = rows()
     check("粘贴 2×2（含多行单元格）", r[5][1:3] == ["P", "Q"] and r[6][1:3] == ["多\n行", "S"], str(r[5:7]))
-    d.click(996, 127); time.sleep(0.3); d.click(1245, 127); time.sleep(0.8)
+    d.click(903, 127); time.sleep(0.3); d.click(1245, 127); time.sleep(0.8)
     r = rows()
     check("一次撤销还原整个粘贴", r[5][1:3] == ["50", "x5"] and r[6][1:3] == ["60", "x6"], str(r[5:7]))
     # 4) 单值填充选区：选 D1:D4，粘贴 "Z"
@@ -91,12 +91,12 @@ try:
     d.click(1245, 127); time.sleep(0.8)
     r = rows()
     check("Delete 清空选区", r[6][:2] == ["", ""] and r[7][:2] == ["", ""] and r[8][:2] == ["8", "80"] and r[0][3] == "Z", str(r[6:9]))
-    # 6) 行号拖动选择多行 → 状态栏统计
-    drag(29, cy(1), 29, cy(3)); time.sleep(0.5)
+    # 6) 拖动选择多行区域 → 状态栏统计（拖动行号现在用于排序，见 verify_rows.py）
+    drag(cx(0), cy(1), cx(3), cy(3)); time.sleep(0.5)
     d.shot(os.path.join(out, "sel_4_rows.png"))
     rclick(cx(0), cy(2)); menu(cx(0), cy(2), 0); time.sleep(0.4)
     got = clip_get()
-    check("整行多选复制", got == "1\t10\tx1\tZ\r\n2\t20\tx2\tZ\r\n3\t30\tx3\tZ", repr(got))
+    check("多行区域复制", got == "1\t10\tx1\tZ\r\n2\t20\tx2\tZ\r\n3\t30\tx3\tZ", repr(got))
 finally:
     d.close()
 print("ALL OK" if ok else "SOME FAILED")

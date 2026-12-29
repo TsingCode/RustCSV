@@ -94,6 +94,7 @@ To compare for yourself, download the sample used in the last row above (entirel
 - **Multi-select with stats**: drag, Shift+click, whole rows / columns / select all; the status bar shows count, sum, average, min and max live.
 - **Copy & paste that just works**: copied ranges paste straight into Excel, Google Sheets, WPS and others as a table; you can also copy with headers or as a Markdown table.
 - **Context menu**: copy, paste, clear, filter by the current value, sort by column, select row / column, hide column.
+- **Insert, delete and reorder rows / columns**: click a row number to select that row's filled cells; drag a row number up or down to reorder; right-click a row number to insert N rows above / below, delete or hide rows; the column header menu inserts a column left / right or deletes it. Everything is undoable and you're prompted to save.
 - **About dialog**: "Help → About RustCSV" has buttons for the GitHub repository and Download Latest, opened in your default browser.
 - **Friendly with long text**: multi-line cells show an "N lines" badge; the resizable preview panel shows the full content, and in Edit mode you edit right there.
 
@@ -101,6 +102,7 @@ To compare for yourself, download the sample used in the last row above (entirel
 
 - **Edit-mode switch**: read-only by default; undo / redo, with paste and clear each counting as one step.
 - **Saving never mangles the file**: only edited rows are rewritten; the original encoding (UTF-8 / GB18030), line endings and blank lines are preserved. You're warned before closing a file with unsaved changes.
+- **Save As / Export filtered rows**: keep the original untouched by saving your changes to a new file (`Ctrl+Shift+S`); once a search or filter is active, an "Export Filtered" button appears in the toolbar and writes the rows and columns you see to a new CSV.
 
 **Details**
 
@@ -114,14 +116,16 @@ To compare for yourself, download the sample used in the last row above (entirel
 | Action                                                | Shortcut                                                                  |
 | ----------------------------------------------------- | ------------------------------------------------------------------------- |
 | Open / Save / Search                                  | `Ctrl+O` / `Ctrl+S` / `Ctrl+F`                                            |
+| Save As                                               | `Ctrl+Shift+S`                                                            |
 | Edit mode                                             | `Ctrl+E`                                                                  |
 | Undo / Redo                                           | `Ctrl+Z` / `Ctrl+Shift+Z` (or `Ctrl+Y`)                                   |
-| Multi-select                                          | Drag, `Shift`+click, `Shift`+arrows; click a row number to select the row |
+| Multi-select                                          | Drag, `Shift`+click, `Shift`+arrows; click a row number to select its filled cells |
+| Reorder rows                                          | Drag a row number up or down                                              |
 | Select all / Copy / Copy with headers / Paste / Clear | `Ctrl+A` / `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+V` / `Delete`                |
 | Move selection / Edit selected cell                   | Arrow keys / `Enter`                                                      |
 | Preview panel: new line / apply / revert              | `Enter` / `Ctrl+Enter` / `Esc`                                            |
 | Switch tabs                                           | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+1…9`                                 |
-| Context menu                                          | Right-click a cell or row number                                          |
+| Context menu                                          | Right-click a cell; right-click a row number to insert / delete / hide rows; click a column header to insert / delete columns |
 | Close popup / deselect                                | `Esc`                                                                     |
 
 On macOS, `Ctrl` becomes `⌘`.
@@ -152,7 +156,7 @@ bash scripts/bundle_macos.sh                                     # → target/ma
 - Large-file benchmark: `RUSTCSV_BENCH=<read-only big file> RUSTCSV_BENCH_SAVE=<writable copy> cargo test --release -p rustcsv-core bench_big -- --ignored --nocapture`
 - Startup time: `python scripts/bench_startup.py target/release/RustCSV.exe`; memory sampling: `python scripts/bench_memory.py <exe> <csv>`
 - Comparison with other apps: `python scripts/gen_bench_csv.py` to create test data, then `python scripts/bench_compare.py <rustcsv|excel|vscode> <csv>`
-- UI regression (Windows): `scripts/verify_ui.py`, `verify_select.py`, `verify_scroll.py`, `verify_close.py`; screenshots go to `target/uishots/`
+- UI regression (Windows): `scripts/verify_ui.py`, `verify_select.py`, `verify_scroll.py`, `verify_close.py`, `verify_rows.py` (row / column edits, drag reorder, Save As, export; needs `pip install pywinauto`); screenshots go to `target/uishots/`
 
 </details>
 
@@ -176,6 +180,8 @@ bash scripts/bundle_macos.sh                                     # → target/ma
 - Don't truncate or rewrite a file with another program while RustCSV has it open (a general limitation of memory mapping). RustCSV's own save writes a temporary file and then replaces the original, so it isn't affected.
 - Sorting builds a key (up to 256 characters) for each row involved, so memory and time grow with the row count when sorting hundreds of millions of rows.
 - The row-number column widens automatically for huge row counts; a single record can't exceed 4 GB. On Windows, saving relies on replacing a file that is still mapped (Windows 10 and later).
+- The first row insert / delete / move builds a row-order table (4 bytes per row, about 100 MB for 25 million rows); undo history stores only the operations. Saving after structural changes rewrites the whole file in the new order, so it's slower than saving cell edits on big files, and structural undo history is cleared after saving.
+- Rows can't be reordered by dragging while a search, filter, sort or hidden rows are active (the display order differs from the file order); clear them first.
 
 ## License & credits
 

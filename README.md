@@ -92,6 +92,7 @@
 - **多选与统计**：拖动、Shift+点击、整行 / 整列 / 全选；状态栏实时显示计数、求和、平均、最小、最大。
 - **复制粘贴互通**：复制的内容直接粘贴到 Excel、WPS、飞书、企业微信表格即成表格；也可复制为含表头的表格或 Markdown 表格。
 - **右键菜单**：复制、粘贴、清空、按当前值筛选、按列排序、选中整行 / 整列、隐藏列。
+- **行列增删与排序**：点行号选中该行有数据的列；按住行号上下拖动调整行顺序；行号右键可在上方 / 下方插入 N 行、删除或隐藏行；列标题菜单可在左 / 右侧插入列、删除列。都能撤销，改完提示保存。
 - **关于**：「帮助 → 关于 RustCSV」里有 GitHub 仓库和「下载新版本」按钮，点击用系统浏览器打开。
 - **长文本友好**：多行单元格显示「N 行」标签；底部预览面板完整显示内容，可拖拽调整高度，编辑模式下直接在面板里改。
 
@@ -99,6 +100,7 @@
 
 - **编辑模式开关**：默认只读，打开后才能修改；支持撤销 / 重做，粘贴和清空都算一步。
 - **保存不破坏原文件**：只重写改过的行，原编码（UTF-8 / GB18030）、换行符和空行都保留；关闭未保存的文件会提醒。
+- **另存为 / 导出筛选结果**：改完不想覆盖原文件，用「另存为」存成新文件（`Ctrl+Shift+S`）；搜索或筛选生效后，工具栏出现「导出筛选结果」，把当前看到的行和列直接存成新的 CSV。
 
 **细节**
 
@@ -112,14 +114,16 @@
 | 操作                                   | 快捷键                                                     |
 | -------------------------------------- | ---------------------------------------------------------- |
 | 打开 / 保存 / 搜索                     | `Ctrl+O` / `Ctrl+S` / `Ctrl+F`                             |
+| 另存为                                 | `Ctrl+Shift+S`                                             |
 | 编辑模式                               | `Ctrl+E`                                                   |
 | 撤销 / 重做                            | `Ctrl+Z` / `Ctrl+Shift+Z`（或 `Ctrl+Y`）                   |
-| 多选                                   | 拖动、`Shift`+点击、`Shift`+方向键；点行号选整行           |
+| 多选                                   | 拖动、`Shift`+点击、`Shift`+方向键；点行号选该行有数据的列 |
+| 调整行顺序                             | 按住行号上下拖动                                           |
 | 全选 / 复制 / 复制含表头 / 粘贴 / 清空 | `Ctrl+A` / `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+V` / `Delete` |
 | 移动选中 / 编辑选中单元格              | 方向键 / `Enter`                                           |
 | 预览面板：换行 / 应用 / 还原           | `Enter` / `Ctrl+Enter` / `Esc`                             |
 | 切换标签页                             | `Ctrl+Tab` / `Ctrl+Shift+Tab`，`Ctrl+1…9`                  |
-| 右键菜单                               | 单元格或行号上点右键                                       |
+| 右键菜单                               | 单元格上点右键；行号右键插入 / 删除 / 隐藏行；点列标题插入 / 删除列 |
 | 关闭弹层 / 取消选中                    | `Esc`                                                      |
 
 macOS 上 `Ctrl` 对应 `⌘`。
@@ -150,7 +154,7 @@ bash scripts/bundle_macos.sh                                     # 生成 target
 - 大文件基准：`RUSTCSV_BENCH=<只读大文件> RUSTCSV_BENCH_SAVE=<可写副本> cargo test --release -p rustcsv-core bench_big -- --ignored --nocapture`
 - 启动耗时：`python scripts/bench_startup.py target/release/RustCSV.exe`；进程内存采样：`python scripts/bench_memory.py <exe> <csv>`
 - 与其他软件对比：`python scripts/gen_bench_csv.py` 生成测试数据，`python scripts/bench_compare.py <rustcsv|excel|vscode> <csv>`
-- 界面回归（Windows）：`scripts/verify_ui.py`、`verify_select.py`、`verify_scroll.py`、`verify_close.py`，截图输出到 `target/uishots/`
+- 界面回归（Windows）：`scripts/verify_ui.py`、`verify_select.py`、`verify_scroll.py`、`verify_close.py`、`verify_rows.py`（行列增删 / 拖动排序 / 另存为 / 导出，需要 `pip install pywinauto`），截图输出到 `target/uishots/`
 
 </details>
 
@@ -179,6 +183,8 @@ bash scripts/bundle_macos.sh                                     # 生成 target
 - 文件被映射期间请勿用其他程序截断或改写它（内存映射的通用限制，可能导致读取异常）；本程序自己保存时会先写临时文件再替换，不受影响。
 - 排序会为参与排序的每行生成一个排序键（最多 256 字符），几亿行排序时这部分内存与耗时随行数增长。
 - 行号列按行数自动加宽（上千万行也能完整显示），单条记录不能超过 4GB；Windows 上保存依赖系统支持替换仍被映射的文件（Windows 10 及以上）。
+- 第一次插入 / 删除 / 移动行时会生成一份行顺序表（每行 4 字节，2500 万行约 100MB），撤销记录只存操作本身。含行列结构修改的保存需要按新顺序整表重写，大文件会比只改单元格的保存慢；保存后行列结构的撤销记录会清空。
+- 有搜索、筛选、排序或隐藏行时不能拖动行号排序（显示顺序与文件顺序不一致），请先清除。
 
 ## 许可证与致谢
 

@@ -179,6 +179,40 @@ pub enum Source {
 // CsvData
 // ============================================================
 
+/// 结构布局：行 / 列的显示顺序与新增行列。None 表示与文件原始顺序一致（不占内存）。
+/// 行 / 列都用稳定 id 标识：原始行列 id 即文件中的序号，新增行 id 从 orig_rows 起、
+/// 新增列 id 从 n_cols 起；覆盖层（edits）也按 id 存放，所以删除 / 移动不会丢失修改。
+#[derive(Clone, Default, PartialEq)]
+pub struct Layout {
+    /// 逻辑行号 → 行 id
+    pub rows: Option<Arc<Vec<u32>>>,
+    /// 逻辑列位置 → 列 id
+    pub cols: Option<Arc<Vec<u32>>>,
+    /// 新增列的列名（列 id = n_cols + 下标）
+    pub added_headers: Vec<String>,
+    pub added_rows: usize,
+    pub added_cols: usize,
+}
+
+/// 一次结构修改（用于撤销 / 重做）。行列都按位置与稳定 id 记录。
+#[derive(Clone, Debug)]
+pub enum StructOp {
+    /// 在位置 at 插入 n 个新行（行 id 为 first..first+n）
+    InsertRows { at: usize, first: u32, n: usize },
+    /// 删除位置 pos（升序）上的行，ids 为对应的行 id
+    DeleteRows { pos: Vec<usize>, ids: Vec<u32> },
+    /// 第 from 行移动到第 to 行
+    MoveRow { from: usize, to: usize },
+    InsertCol { at: usize, id: u32 },
+    DeleteCol { at: usize, id: u32 },
+}
+
+impl Layout {
+    pub fn is_plain(&self) -> bool {
+        self.rows.is_none() && self.cols.is_none() && self.added_headers.is_empty() && self.added_rows == 0 && self.added_cols == 0
+    }
+}
+
 /// 一整个 CSV 表。Arc 共享给 UI 线程与后台任务；克隆只复制索引块的 Arc 与覆盖层。
 #[derive(Clone)]
 pub struct CsvData {
@@ -193,7 +227,9 @@ pub struct CsvData {
     pub encoding: &'static str,
     /// 按列估算的像素宽度（后台线程算好，UI 不再阻塞）。
     pub col_widths: Vec<f32>,
+    /// 文件原始列数
     pub n_cols: usize,
+    pub layout: Layout,
 }
 
 impl CsvData {
@@ -215,6 +251,7 @@ impl CsvData {
             encoding: "UTF-8",
             col_widths,
             n_cols,
+            layout: Layout::default(),
         }
     }
 
@@ -225,14 +262,58 @@ impl CsvData {
         d
     }
 
+    /// 文件本身的列数（不含新增列）。
     pub fn n_cols(&self) -> usize {
-        self.n_cols
+        match &self.layout.cols {
+            Some(c) => c.len(),
+            None => self.n_cols,
+        }
     }
 
-    pub fn n_rows(&self) -> usize {
+    /// 文件本身的行数（不含新增行）。
+    pub fn source_rows(&self) -> usize {
         match &self.source {
             Source::Mem(rows) => rows.len(),
             Source::Map { index, .. } => index.len(),
+        }
+    }
+
+    pub fn n_rows(&self) -> usize {
+        match &self.layout.rows {
+            Some(r) => r.len(),
+            None => self.source_rows(),
+        }
+    }
+
+    /// 逻辑行号 → 行 id（布局未改动时即行号本身）。
+    pub fn row_id(&self, logical: usize) -> Option<u32> {
+        match &self.layout.rows {
+            Some(r) => r.get(logical).copied(),
+            None => (logical < self.source_rows()).then_some(logical as u32),
+        }
+    }
+
+    /// 逻辑列位置 → 列 id。
+    pub fn col_id(&self, pos: usize) -> Option<u32> {
+        match &self.layout.cols {
+            Some(c) => c.get(pos).copied(),
+            None => (pos < self.n_cols).then_some(pos as u32),
+        }
+    }
+
+    /// 列 id → 逻辑位置。
+    pub fn col_pos(&self, col: u32) -> Option<usize> {
+        match &self.layout.cols {
+            Some(c) => c.iter().position(|&x| x == col),
+            None => ((col as usize) < self.n_cols).then_some(col as usize),
+        }
+    }
+
+    /// 列名（按列 id）。
+    pub fn header(&self, col: u32) -> String {
+        match self.headers.get(col as usize) {
+            Some(h) => h.clone(),
+            None => self.layout.added_headers.get(col as usize - self.n_cols).cloned().unwrap_or_default(),
         }
     }
 
@@ -240,12 +321,14 @@ impl CsvData {
         matches!(self.source, Source::Map { .. })
     }
 
-    /// 常驻内存估算：行索引 + 覆盖层（映射的文件页不计入，由系统按需管理）。
+    /// 常驻内存估算：行索引 + 覆盖层 + 布局（映射的文件页不计入，由系统按需管理）。
     pub fn resident_bytes(&self) -> usize {
         let edits: usize = self.edits.values().flat_map(|m| m.values()).map(|v| v.len() + 48).sum();
+        let layout = self.layout.rows.as_ref().map(|r| r.capacity() * 4).unwrap_or(0)
+            + self.layout.cols.as_ref().map(|r| r.capacity() * 4).unwrap_or(0);
         match &self.source {
-            Source::Mem(rows) => rows.iter().flatten().map(|c| c.len() + 24).sum::<usize>() + edits,
-            Source::Map { index, .. } => index.heap_bytes() + edits,
+            Source::Mem(rows) => rows.iter().flatten().map(|c| c.len() + 24).sum::<usize>() + edits + layout,
+            Source::Map { index, .. } => index.heap_bytes() + edits + layout,
         }
     }
 
@@ -253,58 +336,82 @@ impl CsvData {
         self.encoding != "UTF-8"
     }
 
-    /// 映射区中某行的原始字节。
-    pub fn row_bytes(&self, raw: usize) -> Option<&[u8]> {
+    /// 映射区中某行（行 id）的原始字节。
+    pub fn row_bytes(&self, row: usize) -> Option<&[u8]> {
         match &self.source {
-            Source::Map { map, index } => index.span(raw).map(|(s, e)| &map[s..e]),
+            Source::Map { map, index } => index.span(row).map(|(s, e)| &map[s..e]),
             Source::Mem(_) => None,
         }
     }
 
-    /// 文件中的原始值（不含覆盖层）。
-    pub fn base_row(&self, raw: usize) -> Vec<String> {
+    /// 文件中的原始值（不含覆盖层），按列 id 索引；新增行返回空。
+    pub fn base_row(&self, row: usize) -> Vec<String> {
         match &self.source {
-            Source::Mem(rows) => rows.get(raw).cloned().unwrap_or_default(),
-            Source::Map { .. } => match self.row_bytes(raw) {
+            Source::Mem(rows) => rows.get(row).cloned().unwrap_or_default(),
+            Source::Map { .. } => match self.row_bytes(row) {
                 Some(b) => parse_row(b, self.delimiter as u8, self.gb()),
                 None => Vec::new(),
             },
         }
     }
 
-    /// 当前值（应用覆盖层）。
-    pub fn row(&self, raw: usize) -> Vec<String> {
-        let mut row = self.base_row(raw);
-        if let Some(e) = self.edits.get(&(raw as u32)) {
+    /// 当前值（应用覆盖层），按行 id、列 id 索引。
+    pub fn row(&self, row: usize) -> Vec<String> {
+        let mut r = self.base_row(row);
+        if let Some(e) = self.edits.get(&(row as u32)) {
             for (&c, v) in e {
                 let c = c as usize;
-                if row.len() <= c {
-                    row.resize(c + 1, String::new());
+                if r.len() <= c {
+                    r.resize(c + 1, String::new());
                 }
-                row[c] = v.clone();
+                r[c] = v.clone();
             }
         }
-        row
+        r
     }
 
     /// 内存数据且无修改时借用，避免克隆。
-    fn fields(&self, raw: usize) -> Cow<'_, [String]> {
+    fn fields(&self, row: usize) -> Cow<'_, [String]> {
         if let Source::Mem(rows) = &self.source {
-            if !self.edits.contains_key(&(raw as u32)) {
-                return Cow::Borrowed(rows.get(raw).map(|r| r.as_slice()).unwrap_or(&[]));
+            if !self.edits.contains_key(&(row as u32)) {
+                return Cow::Borrowed(rows.get(row).map(|r| r.as_slice()).unwrap_or(&[]));
             }
         }
-        Cow::Owned(self.row(raw))
+        Cow::Owned(self.row(row))
     }
 
-    pub fn cell(&self, raw: usize, col: usize) -> String {
-        if let Some(v) = self.edits.get(&(raw as u32)).and_then(|e| e.get(&(col as u32))) {
+    /// 单元格当前值（行 id、列 id）。
+    pub fn cell(&self, row: usize, col: usize) -> String {
+        if let Some(v) = self.edits.get(&(row as u32)).and_then(|e| e.get(&(col as u32))) {
             return v.clone();
         }
         match &self.source {
-            Source::Mem(rows) => rows.get(raw).and_then(|r| r.get(col)).cloned().unwrap_or_default(),
+            Source::Mem(rows) => rows.get(row).and_then(|r| r.get(col)).cloned().unwrap_or_default(),
             Source::Map { .. } => {
-                let Some(b) = self.row_bytes(raw) else {
+                if col >= self.n_cols {
+                    return String::new();
+                }
+                let Some(b) = self.row_bytes(row) else {
+                    return String::new();
+                };
+                if self.gb() {
+                    parse_row(b, self.delimiter as u8, true).into_iter().nth(col).unwrap_or_default()
+                } else {
+                    nth_field(b, self.delimiter as u8, col).unwrap_or_default()
+                }
+            }
+        }
+    }
+
+    /// 文件中的原值（不含覆盖层）。
+    pub fn base_cell(&self, row: usize, col: usize) -> String {
+        match &self.source {
+            Source::Mem(rows) => rows.get(row).and_then(|r| r.get(col)).cloned().unwrap_or_default(),
+            Source::Map { .. } => {
+                if col >= self.n_cols {
+                    return String::new();
+                }
+                let Some(b) = self.row_bytes(row) else {
                     return String::new();
                 };
                 if self.gb() {
@@ -317,12 +424,9 @@ impl CsvData {
     }
 
     /// 写入覆盖层；与文件原值相同则移除该项。
-    pub fn set_edit(&mut self, raw: usize, col: usize, value: String) {
-        let base = match &self.source {
-            Source::Mem(rows) => rows.get(raw).and_then(|r| r.get(col)).cloned().unwrap_or_default(),
-            Source::Map { .. } => self.base_row(raw).into_iter().nth(col).unwrap_or_default(),
-        };
-        let key = raw as u32;
+    pub fn set_edit(&mut self, row: usize, col: usize, value: String) {
+        let base = self.base_cell(row, col);
+        let key = row as u32;
         if value == base {
             if let Some(e) = self.edits.get_mut(&key) {
                 e.remove(&(col as u32));
@@ -335,6 +439,196 @@ impl CsvData {
         }
     }
 
+    // ---- 结构编辑：行 / 列 的插入、删除、移动（只改布局，不改映射数据） ----
+    // 每个操作返回一个 StructOp，撤销 / 重做只记录操作本身（几十字节），不保存整份行顺序快照。
+
+    /// 当前的行 id 顺序（可写副本）。
+    pub fn rows_vec(&self) -> Vec<u32> {
+        match &self.layout.rows {
+            Some(r) => r.as_ref().clone(),
+            None => (0..self.source_rows() as u32).collect(),
+        }
+    }
+
+    /// 当前的列 id 顺序（可写副本）。
+    pub fn cols_vec(&self) -> Vec<u32> {
+        match &self.layout.cols {
+            Some(c) => c.as_ref().clone(),
+            None => (0..self.n_cols as u32).collect(),
+        }
+    }
+
+    /// 可原地修改的行顺序（首次结构修改时才生成，每行 4 字节）。
+    fn rows_mut(&mut self) -> &mut Vec<u32> {
+        if self.layout.rows.is_none() {
+            self.layout.rows = Some(Arc::new((0..self.source_rows() as u32).collect()));
+        }
+        Arc::make_mut(self.layout.rows.as_mut().unwrap())
+    }
+
+    fn cols_mut(&mut self) -> &mut Vec<u32> {
+        if self.layout.cols.is_none() {
+            self.layout.cols = Some(Arc::new((0..self.n_cols as u32).collect()));
+        }
+        Arc::make_mut(self.layout.cols.as_mut().unwrap())
+    }
+
+    /// 在逻辑位置 at 之前插入 n 个空行。
+    pub fn insert_rows(&mut self, at: usize, n: usize) -> StructOp {
+        let at = at.min(self.n_rows());
+        let first = self.source_rows() as u32 + self.layout.added_rows as u32;
+        self.layout.added_rows += n;
+        let op = StructOp::InsertRows { at, first, n };
+        self.apply_op(&op);
+        op
+    }
+
+    /// 删除给定逻辑位置的行。
+    pub fn delete_rows(&mut self, logical: &[usize]) -> StructOp {
+        let n = self.n_rows();
+        let mut pos: Vec<usize> = logical.iter().copied().filter(|&i| i < n).collect();
+        pos.sort_unstable();
+        pos.dedup();
+        let ids = pos.iter().filter_map(|&i| self.row_id(i)).collect();
+        let op = StructOp::DeleteRows { pos, ids };
+        self.apply_op(&op);
+        op
+    }
+
+    /// 把逻辑行 from 移动到最终位置 to（移动后它位于第 to 行）。
+    pub fn move_row(&mut self, from: usize, to: usize) -> Option<StructOp> {
+        let n = self.n_rows();
+        if from >= n {
+            return None;
+        }
+        let to = to.min(n - 1);
+        if to == from {
+            return None;
+        }
+        let op = StructOp::MoveRow { from, to };
+        self.apply_op(&op);
+        Some(op)
+    }
+
+    /// 在逻辑列位置 at 之前插入一列。
+    pub fn insert_col(&mut self, at: usize, header: String) -> StructOp {
+        let at = at.min(self.n_cols());
+        let id = self.n_cols as u32 + self.layout.added_cols as u32;
+        self.layout.added_headers.push(header);
+        self.layout.added_cols += 1;
+        let op = StructOp::InsertCol { at, id };
+        self.apply_op(&op);
+        op
+    }
+
+    /// 删除逻辑列位置 at 的列（至少保留一列）。
+    pub fn delete_col(&mut self, at: usize) -> Option<StructOp> {
+        if at >= self.n_cols() || self.n_cols() <= 1 {
+            return None;
+        }
+        let id = self.col_id(at)?;
+        let op = StructOp::DeleteCol { at, id };
+        self.apply_op(&op);
+        Some(op)
+    }
+
+    /// 执行（重做）一个结构操作。
+    pub fn apply_op(&mut self, op: &StructOp) {
+        match op {
+            StructOp::InsertRows { at, first, n } => {
+                let v = self.rows_mut();
+                let at = (*at).min(v.len());
+                v.splice(at..at, *first..*first + *n as u32);
+            }
+            StructOp::DeleteRows { pos, .. } => {
+                let v = self.rows_mut();
+                // 从后往前删，前面的位置不受影响；连续区间一次 drain
+                let mut i = pos.len();
+                while i > 0 {
+                    let end = pos[i - 1];
+                    let mut start = end;
+                    i -= 1;
+                    while i > 0 && pos[i - 1] + 1 == start {
+                        start = pos[i - 1];
+                        i -= 1;
+                    }
+                    if end < v.len() {
+                        v.drain(start..=end);
+                    }
+                }
+            }
+            StructOp::MoveRow { from, to } => {
+                let v = self.rows_mut();
+                if *from < v.len() {
+                    let id = v.remove(*from);
+                    let at = (*to).min(v.len());
+                    v.insert(at, id);
+                }
+            }
+            StructOp::InsertCol { at, id } => {
+                let v = self.cols_mut();
+                let at = (*at).min(v.len());
+                v.insert(at, *id);
+            }
+            StructOp::DeleteCol { at, .. } => {
+                let v = self.cols_mut();
+                if *at < v.len() {
+                    v.remove(*at);
+                }
+            }
+        }
+    }
+
+    /// 撤销一个结构操作。
+    pub fn revert_op(&mut self, op: &StructOp) {
+        match op {
+            StructOp::InsertRows { at, n, .. } => {
+                let v = self.rows_mut();
+                let end = (at + n).min(v.len());
+                v.drain(*at..end);
+            }
+            StructOp::DeleteRows { pos, ids } => {
+                let v = self.rows_mut();
+                // 按原位置从小到大插回，即可还原（连续区间一次 splice）
+                let mut i = 0;
+                while i < pos.len() {
+                    let start = pos[i];
+                    let mut j = i + 1;
+                    while j < pos.len() && pos[j] == pos[j - 1] + 1 {
+                        j += 1;
+                    }
+                    let at = start.min(v.len());
+                    v.splice(at..at, ids[i..j].iter().copied());
+                    i = j;
+                }
+            }
+            StructOp::MoveRow { from, to } => {
+                let v = self.rows_mut();
+                if *to < v.len() {
+                    let id = v.remove(*to);
+                    let at = (*from).min(v.len());
+                    v.insert(at, id);
+                }
+            }
+            StructOp::InsertCol { at, .. } => {
+                let v = self.cols_mut();
+                if *at < v.len() {
+                    v.remove(*at);
+                }
+            }
+            StructOp::DeleteCol { at, id } => {
+                let v = self.cols_mut();
+                let at = (*at).min(v.len());
+                v.insert(at, *id);
+            }
+        }
+    }
+
+    /// 是否做过结构修改（行 / 列顺序、新增行列）。
+    pub fn is_structural(&self) -> bool {
+        !self.layout.is_plain()
+    }
+
     /// 流式加载：追加一块行索引。
     pub fn push_chunk(&mut self, chunk: Arc<IndexChunk>, n_cols: usize) {
         if let Source::Map { index, .. } = &mut self.source {
@@ -343,7 +637,7 @@ impl CsvData {
         self.n_cols = self.n_cols.max(n_cols);
     }
 
-    /// 第 k 块扫描完后释放其文件页。
+    /// 第 k 块扫描完后释放其文件页（仅当行顺序未改动时有效）。
     fn release_chunk(&self, k: usize) {
         if let Source::Map { map, index } = &self.source {
             if let Some(c) = index.chunks.get(k) {
@@ -358,15 +652,16 @@ impl CsvData {
         }
     }
 
-    /// 并行扫描时的行号分块。
+    /// 并行扫描时的行号分块（逻辑行号）。行顺序改动后按固定大小分块。
     fn row_ranges(&self) -> Vec<(usize, usize)> {
-        match &self.source {
-            Source::Map { index, .. } => index.row_ranges(),
-            Source::Mem(rows) => {
-                const B: usize = 1 << 15;
-                (0..rows.len()).step_by(B).map(|s| (s, (s + B).min(rows.len()))).collect()
+        const B: usize = 1 << 15;
+        if self.layout.rows.is_none() {
+            if let Source::Map { index, .. } = &self.source {
+                return index.row_ranges();
             }
         }
+        let n = self.n_rows();
+        (0..n).step_by(B).map(|s| (s, (s + B).min(n))).collect()
     }
 }
 
@@ -644,6 +939,7 @@ fn stream_with(path: &Path, tx: &async_channel::Sender<LoadEvent>, first: usize,
         delimiter,
         encoding,
         col_widths: widths.clone(),
+        layout: Layout::default(),
     };
     send(LoadEvent::Meta(Arc::new(meta)));
 
@@ -1345,7 +1641,10 @@ pub fn compute_view(
             let (lo, hi) = ranges[k];
             let mut out = Vec::new();
             let mut low: Vec<u8> = Vec::new();
-            for raw in lo..hi {
+            for li in lo..hi {
+                // 逻辑行号 → 行 id（映射区的原始行 / 覆盖层键）
+                let Some(raw) = data.row_id(li) else { continue };
+                let raw = raw as usize;
                 let edited = data.edits.contains_key(&(raw as u32));
                 if !edited {
                     if let Some(b) = data.row_bytes(raw) {
@@ -1382,7 +1681,7 @@ pub fn compute_view(
                                 !(ok_f && ok_q)
                             });
                             if ok_f && ok_q {
-                                out.push(raw as u32);
+                                out.push(li as u32);
                             }
                             continue;
                         }
@@ -1396,7 +1695,7 @@ pub fn compute_view(
                     }
                 }
                 if q.is_empty() || fields.iter().any(|cell| contains_lower(cell, &q)) {
-                    out.push(raw as u32);
+                    out.push(li as u32);
                 }
             }
             data.release_chunk(k);
@@ -1415,12 +1714,13 @@ pub fn compute_view(
     let keyed: Vec<(u32, Option<f64>, Box<str>)> = par_map(nblk, |k| {
         rows[k * B..((k + 1) * B).min(rows.len())]
             .iter()
-            .map(|&raw| {
-                let mut s = data.cell(raw as usize, col);
+            .map(|&li| {
+                let raw = data.row_id(li as usize).unwrap_or(0) as usize;
+                let mut s = data.cell(raw, col);
                 if let Some((i, _)) = s.char_indices().nth(KEY_MAX) {
                     s.truncate(i);
                 }
-                (raw, s.trim().parse::<f64>().ok(), s.into_boxed_str())
+                (li, s.trim().parse::<f64>().ok(), s.into_boxed_str())
             })
             .collect::<Vec<_>>()
     })
@@ -1624,6 +1924,17 @@ pub struct Saved {
     pub map: Arc<memmap2::Mmap>,
     pub index: RowIndex,
     pub file_len: u64,
+    pub path: PathBuf,
+    /// 新文件的表头（结构修改后可能新增 / 重排列）
+    pub headers: Vec<String>,
+    /// 新文件的列数
+    pub n_cols: usize,
+    /// 保存时把结构（行 / 列顺序、新增行列）写进了文件
+    pub structural: bool,
+    /// 新文件各逻辑行对应的旧行 id（结构保存时用于迁移保存期间的新修改）
+    pub row_ids: Vec<u32>,
+    /// 新文件各列对应的旧列 id
+    pub col_ids: Vec<u32>,
 }
 
 fn join_fields(fields: &[String], delim: char) -> String {
@@ -1654,11 +1965,44 @@ pub fn save_csv(data: &CsvData) -> anyhow::Result<Saved> {
     let Some(path) = data.path.as_ref() else {
         anyhow::bail!(t("示例数据不支持保存", "Sample data cannot be saved"));
     };
+    save_to(data, path)
+}
+
+/// 另存为：写到新路径（不覆盖原文件），返回新文件的映射。
+pub fn save_csv_as(data: &CsvData, target: &Path) -> anyhow::Result<Saved> {
+    save_to(data, target)
+}
+
+fn save_to(data: &CsvData, target: &Path) -> anyhow::Result<Saved> {
+    if data.is_structural() || !data.is_mapped() {
+        save_structural(data, target)
+    } else {
+        save_plain(data, target)
+    }
+}
+
+fn temp_beside(target: &Path) -> PathBuf {
+    let mut name = target.file_name().map(|s| s.to_os_string()).unwrap_or_default();
+    name.push(".rustcsv.tmp");
+    target.with_file_name(name)
+}
+
+fn finish_file(tmp: &Path, target: &Path, len: u64) -> anyhow::Result<Arc<memmap2::Mmap>> {
+    // Windows 上可以替换仍被映射的旧文件；旧映射在被释放前继续可读。
+    std::fs::rename(tmp, target)?;
+    let f = std::fs::File::open(target)?;
+    let new_map = Arc::new(unsafe { memmap2::Mmap::map(&f)? });
+    anyhow::ensure!(new_map.len() as u64 == len, "{}", t("保存后文件长度不一致", "File length mismatch after saving"));
+    Ok(new_map)
+}
+
+/// 无结构修改：整块复用未改动的行索引，写到 target（原文件或另存目标）。
+fn save_plain(data: &CsvData, target: &Path) -> anyhow::Result<Saved> {
     let Source::Map { map, index } = &data.source else {
         anyhow::bail!(t("该数据不支持保存", "This data cannot be saved"));
     };
     let all: &[u8] = map;
-    let tmp = path.with_extension("csv.tmp");
+    let tmp = temp_beside(target);
     let file = std::fs::File::create(&tmp)?;
     let mut w = std::io::BufWriter::with_capacity(8 << 20, file);
     let first_base = index.chunks.first().map(|c| c.base as usize).unwrap_or(all.len());
@@ -1719,12 +2063,187 @@ pub fn save_csv(data: &CsvData) -> anyhow::Result<Saved> {
     let file = w.into_inner().map_err(|e| anyhow::anyhow!("{e}"))?;
     file.sync_all()?;
     drop(file);
-    // Windows 上可以替换仍被映射的旧文件；旧映射在被释放前继续可读。
-    std::fs::rename(&tmp, path)?;
-    let f = std::fs::File::open(path)?;
-    let new_map = Arc::new(unsafe { memmap2::Mmap::map(&f)? });
-    anyhow::ensure!(new_map.len() as u64 == pos, "{}", t("保存后文件长度不一致", "File length mismatch after saving"));
-    Ok(Saved { map: new_map, index: new_index, file_len: pos })
+    let new_map = finish_file(&tmp, target, pos)?;
+    Ok(Saved {
+        map: new_map,
+        index: new_index,
+        file_len: pos,
+        path: target.to_path_buf(),
+        headers: data.headers.clone(),
+        n_cols: data.n_cols,
+        structural: false,
+        row_ids: (0..data.source_rows() as u32).collect(),
+        col_ids: (0..data.n_cols as u32).collect(),
+    })
+}
+
+/// 结构修改后的保存：按当前行 / 列顺序整表重写。
+/// 未修改的原始行仍整段拷贝原始字节（保留编码与换行），其余行重新序列化。
+fn save_structural(data: &CsvData, target: &Path) -> anyhow::Result<Saved> {
+    const SAVE_CHUNK: u64 = 64 << 20;
+    struct W {
+        w: std::io::BufWriter<std::fs::File>,
+        pos: u64,
+        base: u64,
+        rel: Vec<u32>,
+        index: RowIndex,
+        max_fields: usize,
+    }
+    impl W {
+        fn begin(&mut self) -> anyhow::Result<()> {
+            if self.rel.is_empty() {
+                self.base = self.pos;
+            }
+            if self.pos - self.base > u32::MAX as u64 {
+                anyhow::bail!(t("保存后单块超过 4GB", "A chunk exceeds 4 GB after saving"));
+            }
+            self.rel.push((self.pos - self.base) as u32);
+            Ok(())
+        }
+        fn end(&mut self) {
+            if self.pos - self.base >= SAVE_CHUNK {
+                let rel = std::mem::take(&mut self.rel);
+                self.index.push(Arc::new(IndexChunk { base: self.base, end: self.pos, rel: Arc::new(rel), max_fields: self.max_fields }));
+            }
+        }
+        fn finish(mut self) -> anyhow::Result<(RowIndex, u64)> {
+            if !self.rel.is_empty() {
+                let rel = std::mem::take(&mut self.rel);
+                self.index.push(Arc::new(IndexChunk { base: self.base, end: self.pos, rel: Arc::new(rel), max_fields: self.max_fields }));
+            }
+            let file = self.w.into_inner().map_err(|e| anyhow::anyhow!("{e}"))?;
+            file.sync_all()?;
+            Ok((self.index, self.pos))
+        }
+    }
+    let rows: Vec<u32> = data.rows_vec();
+    let cols: Vec<u32> = data.cols_vec();
+    let n_cols = cols.len();
+    let headers: Vec<String> = cols.iter().map(|&c| data.header(c)).collect();
+    let tmp = temp_beside(target);
+    let file = std::fs::File::create(&tmp)?;
+    let mut w = W {
+        w: std::io::BufWriter::with_capacity(4 << 20, file),
+        pos: 0,
+        base: 0,
+        rel: Vec::new(),
+        index: RowIndex::default(),
+        max_fields: n_cols,
+    };
+    let write_line = |w: &mut W, line: &str| -> anyhow::Result<()> {
+        let bytes: Cow<[u8]> = if data.gb() { encoding_rs::GB18030.encode(line).0 } else { Cow::Borrowed(line.as_bytes()) };
+        w.w.write_all(&bytes)?;
+        w.pos += bytes.len() as u64;
+        Ok(())
+    };
+    match &data.source {
+        Source::Map { map, index } => {
+            let all: &[u8] = map;
+            let first_base = index.chunks.first().map(|c| c.base as usize).unwrap_or(all.len());
+            let bom = all.starts_with(&[0xEF, 0xBB, 0xBF]);
+            if bom {
+                w.w.write_all(&all[..3])?;
+                w.pos += 3;
+            }
+            let header_raw = &all[if bom { 3 } else { 0 }..first_base];
+            let eol: &[u8] = if header_raw.ends_with(b"\r\n") { b"\r\n" } else { b"\n" };
+            let header_line = join_fields(&headers, data.delimiter);
+            let hb: Cow<[u8]> = if data.gb() { encoding_rs::GB18030.encode(&header_line).0 } else { Cow::Borrowed(header_line.as_bytes()) };
+            w.w.write_all(&hb)?;
+            w.w.write_all(eol)?;
+            w.pos += (hb.len() + eol.len()) as u64;
+            let src_rows = data.source_rows();
+            // 列顺序未改动时，未修改的原始行可以直接拷贝原始字节（保留原编码与引号写法）
+            let same_cols = data.layout.cols.is_none();
+            for &id in &rows {
+                w.begin()?;
+                let idu = id as usize;
+                if same_cols && idu < src_rows && !data.edits.contains_key(&id) {
+                    if let Some((s, e)) = index.span(idu) {
+                        let body = trim_eol(&all[s..e]);
+                        w.w.write_all(body)?;
+                        w.w.write_all(eol)?;
+                        w.pos += (body.len() + eol.len()) as u64;
+                        w.end();
+                        continue;
+                    }
+                }
+                let full = data.row(idu);
+                let fields: Vec<String> = cols
+                    .iter()
+                    .map(|&c| full.get(c as usize).cloned().unwrap_or_default())
+                    .collect();
+                let line = join_fields(&fields, data.delimiter);
+                write_line(&mut w, &line)?;
+                w.w.write_all(eol)?;
+                w.pos += eol.len() as u64;
+                w.end();
+            }
+        }
+        Source::Mem(_) => {
+            let header_line = join_fields(&headers, data.delimiter);
+            write_line(&mut w, &header_line)?;
+            w.w.write_all(b"\n")?;
+            w.pos += 1;
+            for &id in &rows {
+                w.begin()?;
+                let full = data.row(id as usize);
+                let fields: Vec<String> = cols
+                    .iter()
+                    .map(|&c| full.get(c as usize).cloned().unwrap_or_default())
+                    .collect();
+                let line = join_fields(&fields, data.delimiter);
+                write_line(&mut w, &line)?;
+                w.w.write_all(b"\n")?;
+                w.pos += 1;
+                w.end();
+            }
+        }
+    }
+    let (new_index, len) = w.finish()?;
+    data.release_all();
+    let new_map = finish_file(&tmp, target, len)?;
+    Ok(Saved {
+        map: new_map,
+        index: new_index,
+        file_len: len,
+        path: target.to_path_buf(),
+        headers,
+        n_cols,
+        structural: true,
+        row_ids: rows,
+        col_ids: cols,
+    })
+}
+
+/// 导出：按给定的行（行 id，按导出顺序）与列（列 id，按导出顺序）写出 CSV（UTF-8 带 BOM）。
+/// 总是写表头。返回写入的字节数。
+pub fn export_csv(data: &CsvData, target: &Path, rows: &[u32], cols: &[u32]) -> anyhow::Result<u64> {
+    let tmp = temp_beside(target);
+    let file = std::fs::File::create(&tmp)?;
+    let mut w = std::io::BufWriter::with_capacity(4 << 20, file);
+    let mut pos: u64 = 0;
+    w.write_all(&[0xEF, 0xBB, 0xBF])?;
+    pos += 3;
+    let headers: Vec<String> = cols.iter().map(|&c| data.header(c)).collect();
+    let mut line = join_fields(&headers, data.delimiter);
+    line.push('\n');
+    w.write_all(line.as_bytes())?;
+    pos += line.len() as u64;
+    for &id in rows {
+        let full = data.row(id as usize);
+        let fields: Vec<String> = cols.iter().map(|&c| full.get(c as usize).cloned().unwrap_or_default()).collect();
+        let mut line = join_fields(&fields, data.delimiter);
+        line.push('\n');
+        w.write_all(line.as_bytes())?;
+        pos += line.len() as u64;
+    }
+    let file = w.into_inner().map_err(|e| anyhow::anyhow!("{e}"))?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, target)?;
+    data.release_all();
+    Ok(pos)
 }
 
 #[cfg(test)]
@@ -2025,6 +2544,91 @@ mod tests {
         let n = 3;
         assert_eq!(tf!("{n} 行", "{n} rows"), "3 行");
         assert_eq!(tf!("{} 列", "{} cols", 2), "2 列");
+    }
+
+    #[test]
+    fn structural_edits_reorder_insert_delete_and_save() {
+        let text = "a,b,c\n1,2,3\n4,5,6\n7,8,9\n";
+        let p = tmpfile("structural.csv", text.as_bytes());
+        let mut d = load_blocking(&p).unwrap();
+        // 修改一格，再把行 2 移到最前面，删除列 1，插入新列
+        d.set_edit(0, 1, "X".into());
+        assert!(d.move_row(2, 0).is_some());
+        assert_eq!(d.row_id(0), Some(2));
+        assert_eq!(d.row(d.row_id(1).unwrap() as usize), vec!["1", "X", "3"]);
+        let StructOp::InsertCol { id: new_col, .. } = d.insert_col(1, "新".into()) else { panic!() };
+        assert_eq!(d.n_cols(), 4);
+        assert_eq!(d.header(new_col), "新");
+        let del = d.delete_col(0).unwrap();
+        assert!(matches!(del, StructOp::DeleteCol { at: 0, id: 0 }));
+        assert_eq!(d.cols_vec(), vec![new_col, 1, 2]);
+        assert_eq!(d.cell(d.row_id(1).unwrap() as usize, 1), "X");
+        // 在逻辑行 1 之前插入空行
+        let StructOp::InsertRows { first, .. } = d.insert_rows(1, 2) else { panic!() };
+        assert_eq!(d.n_rows(), 5);
+        assert_eq!(d.row_id(1), Some(first));
+        assert!((0..4).all(|c| d.cell(first as usize, c).is_empty()));
+        let saved = save_csv(&d).unwrap();
+        assert!(saved.structural);
+        assert_eq!(saved.headers, vec!["新", "b", "c"]);
+        let out = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(out, "新,b,c\n,8,9\n,,\n,,\n,X,3\n,5,6\n");
+        drop(d);
+        let d2 = load_blocking(&p).unwrap();
+        assert_eq!(d2.n_rows(), 5);
+        assert_eq!(d2.cell(3, 1), "X");
+        assert_eq!(d2.headers, vec!["新", "b", "c"]);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn struct_ops_undo_redo_round_trip() {
+        let rows: Vec<Vec<&str>> = (0..10).map(|_| vec!["x", "y"]).collect();
+        let mut d = mem(rows);
+        let orig = d.rows_vec();
+        let ops = vec![
+            d.insert_rows(3, 2),
+            d.delete_rows(&[0, 1, 5, 7, 8]),
+            d.move_row(4, 0).unwrap(),
+            d.move_row(0, 6).unwrap(),
+            d.insert_col(0, "n".into()),
+            d.delete_col(2).unwrap(),
+        ];
+        let after_rows = d.rows_vec();
+        let after_cols = d.cols_vec();
+        for op in ops.iter().rev() {
+            d.revert_op(op);
+        }
+        assert_eq!(d.rows_vec(), orig);
+        assert_eq!(d.cols_vec(), vec![0, 1]);
+        for op in &ops {
+            d.apply_op(op);
+        }
+        assert_eq!(d.rows_vec(), after_rows);
+        assert_eq!(d.cols_vec(), after_cols);
+    }
+
+    #[test]
+    fn save_as_keeps_original_and_export_writes_selected() {
+        let text = "name,age\nalice,30\nbob,25\n";
+        let p = tmpfile("saveas_src.csv", text.as_bytes());
+        let mut d = load_blocking(&p).unwrap();
+        d.set_edit(0, 1, "31".into());
+        let target = std::env::temp_dir().join("rustcsv_test").join("saveas_dst.csv");
+        let saved = save_csv_as(&d, &target).unwrap();
+        assert_eq!(saved.path, target);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+        let out = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(out, "name,age\nalice,31\nbob,25\n");
+        // 导出：只导出选定行 / 列，带表头
+        let exp = std::env::temp_dir().join("rustcsv_test").join("exported.csv");
+        let bytes = export_csv(&d, &exp, &[1, 0], &[1]).unwrap();
+        assert!(bytes > 0);
+        let out = std::fs::read_to_string(&exp).unwrap();
+        assert_eq!(out.trim_start_matches('\u{feff}'), "age\n25\n31\n");
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_file(&exp);
     }
 
     #[test]
