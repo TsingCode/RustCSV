@@ -1,12 +1,25 @@
 # 推送 v* 标签（如 v1.0.0）时，在 GitHub 的 Windows / macOS 机器上自动编译，
 # 并把 exe、dmg、zip 挂到对应的 Release 页面。
-# 也可以在 Actions 页面点 "Run workflow" 手动运行（只产出构建产物，不发版），用来先试一遍。
+# 也可以在 Actions 页面点 "Run workflow" 手动运行：
+#   - tag 留空：只产出构建产物，不发版，用来先试一遍；
+#   - tag 填已推送的标签（如 v1.0.0）：按该标签的代码编译并发布 Release（标签触发失败时用来补发）。
+#   - mac_runner：macOS 机器排队拿不到时可换一种（macos-15-intel 是 Intel 机器，同样能编出通用版）。
 name: Build & Release
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的标签（如 v1.0.0）；留空则只编译不发版"
+        required: false
+        default: ""
+      mac_runner:
+        description: "macOS 编译机"
+        type: choice
+        default: macos-latest
+        options: [macos-latest, macos-15, macos-14, macos-15-intel]
 
 permissions:
   contents: write
@@ -20,6 +33,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Test (data layer)
@@ -40,9 +55,12 @@ jobs:
 
   macos:
     name: macOS (Apple Silicon + Intel)
-    runs-on: macos-latest
+    runs-on: ${{ inputs.mac_runner || 'macos-latest' }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
@@ -63,7 +81,7 @@ jobs:
 
   release:
     name: Publish Release
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
     needs: [windows, macos]
     runs-on: ubuntu-latest
     steps:
@@ -74,6 +92,7 @@ jobs:
       - run: ls -la dist
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: dist/*
           generate_release_notes: true
           body: |
