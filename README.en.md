@@ -181,7 +181,7 @@ bash scripts/bundle_macos.sh                                     # → target/ma
 - Sorting builds a key (up to 256 characters) for each row involved, so memory and time grow with the row count when sorting hundreds of millions of rows.
 - The row-number column widens automatically for huge row counts; a single record can't exceed 4 GB. On Windows, saving relies on replacing a file that is still mapped (Windows 10 and later).
 - The first row insert / delete / move builds a row-order table (4 bytes per row, about 100 MB for 25 million rows); undo history stores only the operations. Saving after structural changes rewrites the whole file in the new order, so it's slower than saving cell edits on big files, and structural undo history is cleared after saving.
-- Rows can't be reordered by dragging while a search, filter, sort or hidden rows are active (the display order differs from the file order); clear them first.
+- Rows can't be reordered by dragging while the table is sorted by a column (the sort decides the order); clear the sort first. Dragging works with a search, filter or hidden rows active — the row is placed relative to its visible neighbours.
 
 ## License & credits
 

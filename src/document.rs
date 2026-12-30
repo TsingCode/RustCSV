@@ -430,25 +430,43 @@ impl Document {
         ix.len()
     }
 
-    /// 把逻辑行 from 移动到最终位置 to（移动后它位于第 to 行）。
-    pub fn move_row(&mut self, from: usize, to: usize) -> bool {
-        if from >= self.data.n_rows() {
-            return false;
+    /// 按显示位置移动行：把第 d_from 个显示行插到第 g 个显示行之前（g = 显示行数表示放到最后）。
+    /// 有筛选 / 搜索 / 隐藏行时同样可用：按目标位置的邻居换算成文件中的位置。返回移动后的显示行号。
+    pub fn move_row_display(&mut self, d_from: usize, g: usize) -> Option<usize> {
+        let n = self.order.len();
+        if d_from >= n {
+            return None;
         }
-        let Some(op) = Arc::make_mut(&mut self.data).move_row(from, to) else {
-            return false;
-        };
+        let g = g.min(n);
+        if g == d_from || g == d_from + 1 {
+            return None;
+        }
+        let l_from = self.order.get(d_from)?;
+        let l_target = if g < n { self.order.get(g)? } else { self.order.get(n - 1)? + 1 };
+        let to = if l_target > l_from { l_target - 1 } else { l_target };
+        let op = Arc::make_mut(&mut self.data).move_row(l_from, to)?;
         self.push_structure(op);
         self.rows.borrow_mut().clear();
-        // 仅自然顺序时 Order::All 自动跟随逻辑行号
+        let d_to = if g > d_from { g - 1 } else { g };
+        // 显示顺序里存的是逻辑行号：移动后区间内的行号整体平移一位
         if let Order::Rows(v) = &mut self.order {
-            if let Some(ix) = v.iter().position(|&x| x as usize == from) {
-                let id = v.remove(ix);
-                let at = to.min(v.len());
-                v.insert(at, id);
+            for x in v.iter_mut() {
+                let xi = *x as usize;
+                let ni = if xi == l_from {
+                    to
+                } else if l_from < to && xi > l_from && xi <= to {
+                    xi - 1
+                } else if to < l_from && xi >= to && xi < l_from {
+                    xi + 1
+                } else {
+                    xi
+                };
+                *x = ni as u32;
             }
+            let id = v.remove(d_from);
+            v.insert(d_to, id);
         }
-        true
+        Some(d_to)
     }
 
     /// 在逻辑列位置 at 之前插入多列（一步撤销），返回第一个新列 id。

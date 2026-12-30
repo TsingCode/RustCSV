@@ -221,6 +221,27 @@ try:
     mx, my = head_menu(0); d.click(mx + 60, my + HEAD_ITEM["insert_left"]); time.sleep(0.3)
     save(); r = read(cf)
     check("左侧插入 1 列（保存后列名不重复）", r[0][:2] == ["新列 4", "d"] and len(r[0]) == 8, str(r[0]))
+    # 11) 搜索过滤状态下拖动行号 + 排序状态下拒绝拖动
+    ff = os.path.join(tmp, "filt.csv")
+    with open(ff, "w", encoding="utf-8", newline="") as h:
+        w = csv.writer(h, lineterminator="\n"); w.writerow(["n"])
+        for i in range(30): w.writerow([f"r{i}"])
+    d.proc.kill(); time.sleep(0.5)
+    d = Driver(exe, ff); user32.PostMessageW(d.hwnd, 0x0006, 1, 0)
+    d.click(150, 127); d.type("r1"); time.sleep(0.8)          # 可见：r1, r10..r19
+    drag(NUM, cy(0), NUM, 203 + 42 * 3)                        # r1 拖到 r12 之前
+    d.shot(os.path.join(out, "rows_13_filtered_drag.png"))
+    d.click(NUM, cy(2)); got = copy_sel(cx(0), cy(2))
+    check("搜索状态下拖动（界面）", got == "r1", repr(got))
+    d.click(150, 127)
+    for _ in range(2): d.key(0x08)
+    time.sleep(0.6); save(); r = read(ff)
+    check("搜索状态下拖动（文件）", [x[0] for x in r[10:14]] == ["r10", "r11", "r1", "r12"] and r[2][0] == "r2", str([x[0] for x in r[1:15]]))
+    mx, my = head_menu(0); d.click(mx + 60, my + 18); time.sleep(0.6)     # 升序排列
+    before = open(ff, encoding="utf-8").read()
+    drag(NUM, cy(0), NUM, 203 + 42 * 3); save()
+    check("排序状态下拒绝拖动", open(ff, encoding="utf-8").read() == before)
+    d.shot(os.path.join(out, "rows_14_sorted_block.png"))
 finally:
     d.proc.kill()
 print("ALL OK" if ok else "SOME FAILED")

@@ -116,6 +116,8 @@ struct RowDrag {
     target: usize,
     /// 是否已超过阈值进入拖动
     active: bool,
+    /// 当前鼠标位置（窗口坐标），用于跟随光标的提示
+    cur: (f32, f32),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -221,6 +223,7 @@ struct ColDrag {
     /// 插入位置（按可见列计，0..=可见列数，表示插到第 g 个可见列之前）
     target: usize,
     active: bool,
+    cur: (f32, f32),
 }
 
 const ZOOMS: [u32; 10] = [70, 80, 90, 100, 110, 120, 130, 140, 150, 160];
@@ -1337,26 +1340,91 @@ impl CsvViewer {
         cx.notify();
     }
 
+    /// 行 / 列拖动期间的鼠标移动（由窗口级捕获监听调用，不依赖鼠标落在哪个元素上）。
+    /// 返回是否已进入拖动（进入后吞掉事件，避免底下的单元格响应悬停 / 选择）。
+    fn on_drag_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) -> bool {
+        if ev.pressed_button != Some(MouseButton::Left) {
+            // 按键已在窗口外松开，没收到抬起事件
+            let had = self.row_drag.is_some() || self.col_drag.is_some();
+            self.row_drag = None;
+            self.col_drag = None;
+            if had {
+                cx.notify();
+            }
+            return false;
+        }
+        if self.row_drag.is_some() {
+            self.on_row_drag_move(ev, cx);
+            return self.row_drag.is_some_and(|d| d.active);
+        }
+        if self.col_drag.is_some() {
+            self.on_col_drag_move(ev, cx);
+            return self.col_drag.is_some_and(|d| d.active);
+        }
+        false
+    }
+
+    /// 拖动中跟随光标显示的文字。
+    fn drag_label(&self) -> Option<String> {
+        if let Some(rd) = self.row_drag.filter(|d| d.active) {
+            let to = if rd.target > rd.from { rd.target - 1 } else { rd.target };
+            return Some(if to == rd.from {
+                tf!("第 {} 行", "Row {}", rd.from + 1)
+            } else {
+                tf!("第 {} 行 → 第 {} 行", "Row {} → {}", rd.from + 1, to + 1)
+            });
+        }
+        let cd = self.col_drag.filter(|d| d.active)?;
+        let tab = self.tabs.iter().find(|t| t.id == cd.tab)?;
+        let vis = tab.doc.visible_cols();
+        let from = vis.iter().position(|c| *c == cd.col)?;
+        let to = if cd.target > from { cd.target - 1 } else { cd.target };
+        let label = tab.doc.label(cd.col);
+        Some(if to == from { tf!("列「{label}」", "Column \"{label}\"") } else { tf!("列「{label}」→ 第 {} 列", "Column \"{label}\" → {}", to + 1) })
+    }
+
+    /// 拖动期间松开左键。返回是否真的拖动过（是则吞掉事件，表头不再弹出菜单）。
+    fn on_drag_up(&mut self, cx: &mut Context<Self>) -> bool {
+        let active = self.row_drag.is_some_and(|d| d.active) || self.col_drag.is_some_and(|d| d.active);
+        if self.row_drag.is_some() {
+            self.finish_row_drag(cx);
+        }
+        if self.col_drag.is_some() {
+            self.finish_col_drag(cx);
+        }
+        cx.notify();
+        active
+    }
+
     /// 开始按住行号拖动：鼠标移动超过阈值后才进入拖动状态。
     fn on_row_drag_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(mut rd) = self.row_drag else {
             return;
         };
         let (x, y) = (ev.position.x.as_f32(), ev.position.y.as_f32());
+        rd.cur = (x, y);
         if !rd.active {
             if (y - rd.start_y).abs() < 4.0 {
+                self.row_drag = Some(rd);
                 return;
             }
-            // 有筛选 / 排序 / 隐藏行时不能拖动排序
-            let blocked = self
+            // 排序状态下行顺序由排序决定，拖动没有意义；加载中行索引还在变化
+            let (sorted, loading) = self
                 .tabs
                 .iter()
                 .find(|t| t.id == rd.tab)
-                .map(|t| t.doc.is_view_modified())
-                .unwrap_or(true);
-            if blocked {
+                .map(|t| (t.doc.is_sorted(), t.loading.is_some()))
+                .unwrap_or((true, false));
+            if sorted || loading {
                 self.row_drag = None;
-                self.toast(t("请先清除筛选、排序并显示全部行后再拖动排序", "Clear filters, sorting and hidden rows before reordering"), cx);
+                self.toast(
+                    if sorted {
+                        t("当前按列排序中，无法拖动调整行顺序，请先「取消排序」", "Rows are sorted by a column; clear the sort to reorder rows by dragging")
+                    } else {
+                        t("文件还在加载，加载完成后再拖动", "The file is still loading; try again when it's done")
+                    },
+                    cx,
+                );
                 return;
             }
             rd.active = true;
@@ -1406,23 +1474,17 @@ impl CsvViewer {
         }
         self.commit_panel(cx);
         self.panel = None;
-        let Some(tab) = self.tabs.iter().find(|t| t.id == rd.tab) else {
-            return;
-        };
-        let n = tab.doc.order.len();
-        let g = rd.target.min(n);
-        let to = if g > rd.from { g - 1 } else { g };
-        if to == rd.from {
-            cx.notify();
-            return;
-        }
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == rd.tab) else {
             return;
         };
-        if tab.doc.move_row(rd.from, to) {
+        if let Some(to) = tab.doc.move_row_display(rd.from, rd.target) {
             tab.doc.save_ms = None;
-            tab.selected = Some((to, tab.doc.visible_cols().first().copied().unwrap_or(0)));
-            tab.anchor = None;
+            // 移动后整行选中新位置
+            let vis = tab.doc.visible_cols();
+            if let (Some(&c0), Some(&c1)) = (vis.first(), vis.last()) {
+                tab.selected = Some((to, c0));
+                tab.anchor = (c1 != c0).then_some((to, c1));
+            }
             tab.scroll.scroll_to_item(to, ScrollStrategy::Nearest);
             self.toast(tf!("已将第 {} 行移到第 {} 行", "Moved row {} to {}", rd.from + 1, to + 1), cx);
         }
@@ -1437,8 +1499,10 @@ impl CsvViewer {
             return;
         };
         let x = ev.position.x.as_f32();
+        cd.cur = (x, ev.position.y.as_f32());
         if !cd.active {
             if (x - cd.start_x).abs() < 5.0 {
+                self.col_drag = Some(cd);
                 return;
             }
             cd.active = true;
@@ -2441,19 +2505,9 @@ impl Render for CsvViewer {
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| this.on_key_down(ev, w, cx)))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, w, cx| {
-                if this.row_drag.is_some() {
-                    if ev.pressed_button == Some(MouseButton::Left) {
-                        this.on_row_drag_move(ev, cx);
-                        return;
-                    }
-                    this.row_drag = None;
-                }
-                if this.col_drag.is_some() {
-                    if ev.pressed_button == Some(MouseButton::Left) {
-                        this.on_col_drag_move(ev, cx);
-                        return;
-                    }
-                    this.col_drag = None;
+                // 兜底：窗口级拖动监听在按下后的下一帧才注册，这之前的移动在这里处理
+                if (this.row_drag.is_some() || this.col_drag.is_some()) && this.on_drag_move(ev, cx) {
+                    return;
                 }
                 if let Some(mode) = this.drag_sel {
                     if ev.pressed_button == Some(MouseButton::Left) {
@@ -2489,12 +2543,9 @@ impl Render for CsvViewer {
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
                 let mut dirty = false;
-                if this.row_drag.is_some() {
-                    this.finish_row_drag(cx);
-                    dirty = true;
-                }
-                if this.col_drag.is_some() {
-                    this.finish_col_drag(cx);
+                // 兜底：快速点击时抬起可能早于窗口级监听注册，这里结束拖动、清掉状态
+                if this.row_drag.is_some() || this.col_drag.is_some() {
+                    this.on_drag_up(cx);
                     dirty = true;
                 }
                 if this.sb_drag.take().is_some() {
@@ -2513,12 +2564,9 @@ impl Render for CsvViewer {
             }))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
                 let mut dirty = false;
-                if this.row_drag.is_some() {
-                    this.finish_row_drag(cx);
-                    dirty = true;
-                }
-                if this.col_drag.is_some() {
-                    this.finish_col_drag(cx);
+                // 兜底：快速点击时抬起可能早于窗口级监听注册，这里结束拖动、清掉状态
+                if this.row_drag.is_some() || this.col_drag.is_some() {
+                    this.on_drag_up(cx);
                     dirty = true;
                 }
                 if this.sb_drag.take().is_some() {
@@ -2573,6 +2621,63 @@ impl Render for CsvViewer {
         }
         if let Some(dialog) = self.dialog.clone() {
             root = root.child(self.render_dialog(&p, &dialog, cx));
+        }
+        // 行 / 列拖动：注册窗口级（捕获阶段）鼠标监听，鼠标移到任何位置都能跟踪
+        if self.row_drag.is_some() || self.col_drag.is_some() {
+            let view = cx.entity().downgrade();
+            let active = self.row_drag.is_some_and(|d| d.active) || self.col_drag.is_some_and(|d| d.active);
+            root = root.child(
+                div().absolute().inset_0().child(
+                    gpui::canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _cx| {
+                            if active {
+                                window.set_window_cursor_style(CursorStyle::ClosedHand);
+                            }
+                            let v = view.clone();
+                            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _w, cx| {
+                                if phase != gpui::DispatchPhase::Capture {
+                                    return;
+                                }
+                                let swallow = v.update(cx, |this, cx| this.on_drag_move(ev, cx)).unwrap_or(false);
+                                if swallow {
+                                    cx.stop_propagation();
+                                }
+                            });
+                            let v = view.clone();
+                            window.on_mouse_event(move |ev: &MouseUpEvent, phase, _w, cx| {
+                                if phase != gpui::DispatchPhase::Capture || ev.button != MouseButton::Left {
+                                    return;
+                                }
+                                let swallow = v.update(cx, |this, cx| this.on_drag_up(cx)).unwrap_or(false);
+                                if swallow {
+                                    cx.stop_propagation();
+                                }
+                            });
+                        },
+                    )
+                    .size_full(),
+                ),
+            );
+            // 跟随光标的提示
+            if let Some(label) = self.drag_label() {
+                let (x, y) = self.row_drag.filter(|d| d.active).map(|d| d.cur).or(self.col_drag.filter(|d| d.active).map(|d| d.cur)).unwrap_or((0.0, 0.0));
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(x + 16.0))
+                        .top(px(y + 12.0))
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .bg(p.primary_bg)
+                        .text_color(p.primary_text)
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .shadow(vec![gpui::BoxShadow::new(px(0.), px(4.), p.shadow).blur_radius(px(12.))])
+                        .child(label),
+                );
+            }
         }
         if dropping || self.drop_hover {
             root = root.child(
@@ -3199,6 +3304,10 @@ impl CsvViewer {
         let labels: Vec<String> = cols.iter().map(|c| tab.doc.label(*c)).collect();
         let sorted_col = tab.doc.sort_col;
         let sort_desc = tab.doc.sort_desc;
+        let row_drop_y = self
+            .row_drag
+            .filter(|d| d.active && d.tab == tab_id)
+            .map(|d| (offset.y.as_f32() as f64 + d.target as f64 * row_h as f64) as f32);
         let col_drag = self.col_drag.filter(|d| d.active && d.tab == tab_id);
         let col_dragging = col_drag.map(|d| d.col);
         // 拖动表头时的插入指示线位置（相对表格左边）
@@ -3238,8 +3347,11 @@ impl CsvViewer {
                     // 按住表头左右拖动排序（松手时若没拖动则照常弹出列菜单）
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, _w, _cx| {
-                            this.col_drag = Some(ColDrag { tab: tab_id, col, start_x: ev.position.x.as_f32(), target: 0, active: false });
+                        cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                            let pos = (ev.position.x.as_f32(), ev.position.y.as_f32());
+                            this.col_drag = Some(ColDrag { tab: tab_id, col, start_x: pos.0, target: 0, active: false, cur: pos });
+                            // 立即重绘：拖动的全局鼠标监听在下一帧注册
+                            cx.notify();
                         }),
                     )
                     .on_click(cx.listener(move |this, ev: &ClickEvent, w, cx| {
@@ -3540,6 +3652,10 @@ impl CsvViewer {
                             .child(list)
                             .child(self.render_row_numbers(&p, row_h, cx)),
                     )
+                    // 拖动行号时横跨整行的插入指示线
+                    .when_some(row_drop_y, |d, y| {
+                        d.child(div().absolute().left_0().right(px(SB_W)).top(px(y - 1.5)).h(px(3.)).rounded(px(2.)).bg(p.accent))
+                    })
                     .child(self.render_scrollbars(&p, cx)),
             )
             .when_some(col_drop_x, |d, x| {
@@ -3612,7 +3728,8 @@ impl CsvViewer {
                         this.select_rows(ix, true, cx);
                     } else {
                         this.select_rows(ix, false, cx);
-                        this.row_drag = Some(RowDrag { tab: tab_id, from: ix, start_y: y, target: ix, active: false });
+                        this.row_drag = Some(RowDrag { tab: tab_id, from: ix, start_y: y, target: ix, active: false, cur: (ev.position.x.as_f32(), y) });
+                        cx.notify();
                     }
                     this.focus_root(w, cx);
                 }),
@@ -3627,22 +3744,7 @@ impl CsvViewer {
                     this.open_row_menu(ix, ev.position.x.as_f32(), ev.position.y.as_f32(), w, cx);
                 }),
             );
-        // 拖动排序的插入指示线
-        let mut wrap = div().absolute().top_0().left_0().w(px(num_w)).h(px(vh.max(0.0)));
-        if let Some(rd) = dragging {
-            let y = (oy as f64 + rd.target as f64 * row_h as f64) as f32;
-            wrap = wrap.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(y - 1.5))
-                    .h(px(3.))
-                    .rounded(px(2.))
-                    .bg(p.accent),
-            );
-        }
-        wrap.child(col).into_any_element()
+        col.into_any_element()
     }
 
     fn render_scrollbars(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
