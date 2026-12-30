@@ -1,4 +1,4 @@
-# 推送 v* 标签（如 v0.1.0）时，在 GitHub 的 Windows / macOS 机器上自动编译，
+# 推送 v* 标签（如 v1.0.0）时，在 GitHub 的 Windows / macOS 机器上自动编译，
 # 并把 exe、dmg、zip 挂到对应的 Release 页面。
 # 也可以在 Actions 页面点 "Run workflow" 手动运行（只产出构建产物，不发版），用来先试一遍。
 name: Build & Release

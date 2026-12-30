@@ -5042,11 +5042,13 @@ impl CsvViewer {
                     );
             }
             Dialog::About => {
+                // 显示当前版本号，方便与「下载新版本」里的最新版对比
+                let version = env!("CARGO_PKG_VERSION");
                 for line in [
-                    t("RustCSV · 本地 CSV 大文件查看与编辑工具", "RustCSV · A local viewer and editor for large CSV files"),
-                    t("文件仅在本机处理，不会上传到任何服务器。", "Files are processed on this computer and never uploaded anywhere."),
-                    t("双击单元格编辑，拖动表头右缘调整列宽；保存会覆盖原文件并保留原编码与换行，不想覆盖可用「另存为」。", "Double-click a cell to edit; drag a header's right edge to resize. Saving overwrites the original file and keeps its encoding and line endings; use Save As to keep the original."),
-                    t("基于 Rust + GPUI 构建。", "Built with Rust + GPUI."),
+                    tf!("RustCSV {version} · 本地 CSV 大文件查看与编辑工具", "RustCSV {version} · A local viewer and editor for large CSV files"),
+                    t("文件仅在本机处理，不会上传到任何服务器。", "Files are processed on this computer and never uploaded anywhere.").to_string(),
+                    t("双击单元格编辑，拖动表头右缘调整列宽；保存会覆盖原文件并保留原编码与换行，不想覆盖可用「另存为」。", "Double-click a cell to edit; drag a header's right edge to resize. Saving overwrites the original file and keeps its encoding and line endings; use Save As to keep the original.").to_string(),
+                    t("基于 Rust + GPUI 构建。", "Built with Rust + GPUI.").to_string(),
                 ] {
                     card = card.child(div().mb(px(10.)).child(line));
                 }

@@ -4252,7 +4252,7 @@ dependencies = [
 
 [[package]]
 name = "rustcsv"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4266,7 +4266,7 @@ dependencies = [
 
 [[package]]
 name = "rustcsv-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-channel",
