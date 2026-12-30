@@ -203,8 +203,11 @@ pub enum StructOp {
     DeleteRows { pos: Vec<usize>, ids: Vec<u32> },
     /// 第 from 行移动到第 to 行
     MoveRow { from: usize, to: usize },
-    InsertCol { at: usize, id: u32 },
+    /// 在列位置 at 插入 n 个新列（列 id 为 first..first+n）
+    InsertCols { at: usize, first: u32, n: usize },
     DeleteCol { at: usize, id: u32 },
+    /// 第 from 列移动到第 to 列（按全部列计，含隐藏列）
+    MoveCol { from: usize, to: usize },
 }
 
 impl Layout {
@@ -510,15 +513,36 @@ impl CsvData {
         Some(op)
     }
 
-    /// 在逻辑列位置 at 之前插入一列。
-    pub fn insert_col(&mut self, at: usize, header: String) -> StructOp {
+    /// 在逻辑列位置 at 之前插入多列（headers 为新列名）。
+    pub fn insert_cols(&mut self, at: usize, headers: Vec<String>) -> StructOp {
         let at = at.min(self.n_cols());
-        let id = self.n_cols as u32 + self.layout.added_cols as u32;
-        self.layout.added_headers.push(header);
-        self.layout.added_cols += 1;
-        let op = StructOp::InsertCol { at, id };
+        let first = self.n_cols as u32 + self.layout.added_cols as u32;
+        let n = headers.len();
+        self.layout.added_headers.extend(headers);
+        self.layout.added_cols += n;
+        let op = StructOp::InsertCols { at, first, n };
         self.apply_op(&op);
         op
+    }
+
+    /// 在逻辑列位置 at 之前插入一列。
+    pub fn insert_col(&mut self, at: usize, header: String) -> StructOp {
+        self.insert_cols(at, vec![header])
+    }
+
+    /// 把第 from 列移动到最终位置 to（按全部列计）。
+    pub fn move_col(&mut self, from: usize, to: usize) -> Option<StructOp> {
+        let n = self.n_cols();
+        if from >= n {
+            return None;
+        }
+        let to = to.min(n - 1);
+        if to == from {
+            return None;
+        }
+        let op = StructOp::MoveCol { from, to };
+        self.apply_op(&op);
+        Some(op)
     }
 
     /// 删除逻辑列位置 at 的列（至少保留一列）。
@@ -565,15 +589,23 @@ impl CsvData {
                     v.insert(at, id);
                 }
             }
-            StructOp::InsertCol { at, id } => {
+            StructOp::InsertCols { at, first, n } => {
                 let v = self.cols_mut();
                 let at = (*at).min(v.len());
-                v.insert(at, *id);
+                v.splice(at..at, *first..*first + *n as u32);
             }
             StructOp::DeleteCol { at, .. } => {
                 let v = self.cols_mut();
                 if *at < v.len() {
                     v.remove(*at);
+                }
+            }
+            StructOp::MoveCol { from, to } => {
+                let v = self.cols_mut();
+                if *from < v.len() {
+                    let id = v.remove(*from);
+                    let at = (*to).min(v.len());
+                    v.insert(at, id);
                 }
             }
         }
@@ -610,23 +642,43 @@ impl CsvData {
                     v.insert(at, id);
                 }
             }
-            StructOp::InsertCol { at, .. } => {
+            StructOp::InsertCols { at, n, .. } => {
                 let v = self.cols_mut();
-                if *at < v.len() {
-                    v.remove(*at);
-                }
+                let end = (at + n).min(v.len());
+                v.drain(*at..end);
             }
             StructOp::DeleteCol { at, id } => {
                 let v = self.cols_mut();
                 let at = (*at).min(v.len());
                 v.insert(at, *id);
             }
+            StructOp::MoveCol { from, to } => {
+                let v = self.cols_mut();
+                if *to < v.len() {
+                    let id = v.remove(*to);
+                    let at = (*from).min(v.len());
+                    v.insert(at, id);
+                }
+            }
         }
     }
 
-    /// 是否做过结构修改（行 / 列顺序、新增行列）。
+    /// 行 / 列顺序是否与文件不同（新增行列只有出现在顺序里才算）。
     pub fn is_structural(&self) -> bool {
-        !self.layout.is_plain()
+        self.layout.rows.is_some() || self.layout.cols.is_some()
+    }
+
+    /// 结构修改全部撤销后，顺序表虽然还在但与文件一致：可以走普通保存（只重写改过的行）。
+    fn effectively_plain(&self) -> bool {
+        let src = self.source_rows();
+        let rows_ok = self.layout.rows.as_ref().is_none_or(|r| r.len() == src && r.iter().enumerate().all(|(i, &id)| id as usize == i));
+        let cols_ok = self.layout.cols.as_ref().is_none_or(|c| c.len() == self.n_cols && c.iter().enumerate().all(|(i, &id)| id as usize == i));
+        rows_ok
+            && cols_ok
+            && self
+                .edits
+                .iter()
+                .all(|(r, m)| (*r as usize) < src && m.keys().all(|c| (*c as usize) < self.n_cols))
     }
 
     /// 流式加载：追加一块行索引。
@@ -1974,7 +2026,7 @@ pub fn save_csv_as(data: &CsvData, target: &Path) -> anyhow::Result<Saved> {
 }
 
 fn save_to(data: &CsvData, target: &Path) -> anyhow::Result<Saved> {
-    if data.is_structural() || !data.is_mapped() {
+    if !data.is_mapped() || (data.is_structural() && !data.effectively_plain()) {
         save_structural(data, target)
     } else {
         save_plain(data, target)
@@ -2556,7 +2608,7 @@ mod tests {
         assert!(d.move_row(2, 0).is_some());
         assert_eq!(d.row_id(0), Some(2));
         assert_eq!(d.row(d.row_id(1).unwrap() as usize), vec!["1", "X", "3"]);
-        let StructOp::InsertCol { id: new_col, .. } = d.insert_col(1, "新".into()) else { panic!() };
+        let StructOp::InsertCols { first: new_col, .. } = d.insert_col(1, "新".into()) else { panic!() };
         assert_eq!(d.n_cols(), 4);
         assert_eq!(d.header(new_col), "新");
         let del = d.delete_col(0).unwrap();
@@ -2591,7 +2643,9 @@ mod tests {
             d.delete_rows(&[0, 1, 5, 7, 8]),
             d.move_row(4, 0).unwrap(),
             d.move_row(0, 6).unwrap(),
-            d.insert_col(0, "n".into()),
+            d.insert_cols(0, vec!["n".into(), "m".into()]),
+            d.move_col(0, 3).unwrap(),
+            d.move_col(2, 0).unwrap(),
             d.delete_col(2).unwrap(),
         ];
         let after_rows = d.rows_vec();
@@ -2606,6 +2660,24 @@ mod tests {
         }
         assert_eq!(d.rows_vec(), after_rows);
         assert_eq!(d.cols_vec(), after_cols);
+    }
+
+    #[test]
+    fn undone_structure_saves_as_plain() {
+        let text = "a,b\n\"1\",2\n3,4\n";
+        let p = tmpfile("undone.csv", text.as_bytes());
+        let mut d = load_blocking(&p).unwrap();
+        let op = d.move_row(0, 1).unwrap();
+        let op2 = d.move_col(0, 1).unwrap();
+        d.revert_op(&op2);
+        d.revert_op(&op);
+        assert!(d.is_structural());
+        let saved = save_csv(&d).unwrap();
+        assert!(!saved.structural);
+        // 普通保存保留原始字节（引号写法不变）
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+        drop(d);
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]

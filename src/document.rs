@@ -451,16 +451,26 @@ impl Document {
         true
     }
 
-    /// 在逻辑列位置 at 之前插入一列，返回新列 id。
-    pub fn insert_col(&mut self, at: usize, header: String) -> usize {
-        let op = Arc::make_mut(&mut self.data).insert_col(at, header);
+    /// 在逻辑列位置 at 之前插入多列（一步撤销），返回第一个新列 id。
+    pub fn insert_cols(&mut self, at: usize, headers: Vec<String>) -> usize {
+        let op = Arc::make_mut(&mut self.data).insert_cols(at, headers);
         let id = match op {
-            StructOp::InsertCol { id, .. } => id as usize,
+            StructOp::InsertCols { first, .. } => first as usize,
             _ => 0,
         };
         self.push_structure(op);
         self.rows.borrow_mut().clear();
         id
+    }
+
+    /// 把第 from 列移动到第 to 列（按全部列计，一步撤销）。
+    pub fn move_col(&mut self, from: usize, to: usize) -> bool {
+        let Some(op) = Arc::make_mut(&mut self.data).move_col(from, to) else {
+            return false;
+        };
+        self.push_structure(op);
+        self.rows.borrow_mut().clear();
+        true
     }
 
     /// 删除列 id（至少保留一列）。返回是否成功。
@@ -509,7 +519,13 @@ impl Document {
         d.file_len = saved.file_len;
         d.headers = saved.headers;
         d.n_cols = saved.n_cols;
-        d.layout = Layout::default();
+        if saved.structural {
+            d.layout = Layout::default();
+        } else {
+            // 普通保存：文件顺序未变。清掉顺序表，但保留新增行列的编号与列名，撤销 / 重做历史继续可用
+            d.layout.rows = None;
+            d.layout.cols = None;
+        }
         if let Some(w) = new_widths {
             d.col_widths = w;
         }

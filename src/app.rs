@@ -211,6 +211,18 @@ struct ColResize {
     start_w: f32,
 }
 
+/// 按住表头左右拖动排序的状态。
+#[derive(Clone, Copy)]
+struct ColDrag {
+    tab: u64,
+    /// 被拖动的列 id
+    col: usize,
+    start_x: f32,
+    /// 插入位置（按可见列计，0..=可见列数，表示插到第 g 个可见列之前）
+    target: usize,
+    active: bool,
+}
+
 const ZOOMS: [u32; 10] = [70, 80, 90, 100, 110, 120, 130, 140, 150, 160];
 const DEFAULT_ROW_H: f32 = 42.0;
 const COMPACT_ROW_H: f32 = 32.0;
@@ -234,6 +246,9 @@ pub struct CsvViewer {
     col_resize: Option<ColResize>,
     editing: Option<Editing>,
     row_drag: Option<RowDrag>,
+    col_drag: Option<ColDrag>,
+    /// 最近一次表头拖动结束的时间：拖完松手时不再弹出列菜单
+    col_drag_end: Option<std::time::Instant>,
     /// 行菜单里「插入 N 行」的数量输入
     row_count_inputs: [Entity<TextInput>; 2],
     drop_hover: bool,
@@ -276,13 +291,24 @@ impl CsvViewer {
         // 在数量框里按 Enter：直接插入（0 = 上方，1 = 下方）
         for (k, input) in row_count_inputs.iter().enumerate() {
             cx.subscribe(input, move |this, _input, ev: &TextInputEvent, cx| {
-                if matches!(ev, TextInputEvent::Submit) && matches!(this.popup, Some(Popup::Row(_))) {
-                    this.popup = None;
-                    let n = this.row_count(k, cx);
-                    this.insert_rows_relative(k == 0, n, cx);
-                    this.pending_focus = true;
-                    cx.notify();
+                if !matches!(ev, TextInputEvent::Submit) {
+                    return;
                 }
+                let popup = this.popup.clone();
+                let n = this.row_count(k, cx);
+                match popup {
+                    Some(Popup::Row(_)) => {
+                        this.popup = None;
+                        this.insert_rows_relative(k == 0, n, cx);
+                    }
+                    Some(Popup::Head(col)) => {
+                        this.popup = None;
+                        this.insert_col_relative(col, k == 0, n, cx);
+                    }
+                    _ => return,
+                }
+                this.pending_focus = true;
+                cx.notify();
             })
             .detach();
         }
@@ -330,6 +356,8 @@ impl CsvViewer {
             col_resize: None,
             editing: None,
             row_drag: None,
+            col_drag: None,
+            col_drag_end: None,
             row_count_inputs,
             drop_hover: false,
             popup_pos: (0.0, 0.0),
@@ -1092,37 +1120,6 @@ impl CsvViewer {
         self.set_range((n - 1, *vis.last().unwrap()), (0, vis[0]), cx);
     }
 
-    /// 点击行号：选中该行中有数据的全部列（首尾非空列之间的连续区域）；整行为空时选中第一列。
-    fn select_row_data(&mut self, row: usize, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
-            return;
-        };
-        let vis = tab.doc.visible_cols();
-        if vis.is_empty() {
-            return;
-        }
-        // row 是显示行号（筛选 / 排序 / 隐藏行后与逻辑行号不同）
-        let Some(li) = tab.doc.order.get(row) else {
-            return;
-        };
-        let cells = tab.doc.row(li);
-        let mut first: Option<usize> = None;
-        let mut last: Option<usize> = None;
-        for (p, col) in vis.iter().enumerate() {
-            let v = cells.get(*col).map(|s| !s.is_empty()).unwrap_or(false);
-            if v {
-                if first.is_none() {
-                    first = Some(p);
-                }
-                last = Some(p);
-            }
-        }
-        match (first, last) {
-            (Some(p0), Some(p1)) => self.set_range((row, vis[p1]), (row, vis[p0]), cx),
-            _ => self.set_range((row, vis[0]), (row, vis[0]), cx),
-        }
-    }
-
     /// 选中整行；extend 时从已有选区的起始行延伸到 row。
     fn select_rows(&mut self, row: usize, extend: bool, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab() else {
@@ -1154,8 +1151,8 @@ impl CsvViewer {
         }
         let off = tab.scroll.0.borrow().base_handle.offset();
         let top = vp.origin.y.as_f32();
-        let yy = y.clamp(top, top + vp.size.height.as_f32() - 1.0) - top - off.y.as_f32();
-        let row = ((yy / self.row_h()).floor().max(0.0) as usize).min(n - 1);
+        let yy = (y.clamp(top, top + vp.size.height.as_f32() - 1.0) - top) as f64 - off.y.as_f32() as f64;
+        let row = ((yy / self.row_h() as f64).floor().max(0.0) as usize).min(n - 1);
         let xx = x - self.num_w() - off.x.as_f32();
         let scale = self.scale();
         let mut acc = 0.0;
@@ -1217,9 +1214,7 @@ impl CsvViewer {
         let px_x = if x + W + 8.0 > vw { x - W } else { x }.clamp(8.0, (vw - W - 8.0).max(8.0));
         let px_y = if y + H + 8.0 > vh { (vh - H - 8.0).max(8.0) } else { y };
         self.popup_pos = (px_x, px_y);
-        for input in self.row_count_inputs.clone() {
-            input.update(cx, |i, cx| i.set_text("1", cx));
-        }
+        self.reset_count_inputs(cx);
         self.popup = Some(Popup::Row(row));
         cx.notify();
     }
@@ -1395,7 +1390,7 @@ impl CsvViewer {
             tab.scroll.0.borrow().base_handle.offset().y.as_f32()
         };
         let _ = x;
-        let g = (((y - top - oy) / row_h).round() as isize).clamp(0, n as isize) as usize;
+        let g = ((((y - top) as f64 - oy as f64) / row_h as f64).round() as i64).clamp(0, n as i64) as usize;
         rd.target = g;
         self.row_drag = Some(rd);
         cx.notify();
@@ -1430,6 +1425,96 @@ impl CsvViewer {
             tab.anchor = None;
             tab.scroll.scroll_to_item(to, ScrollStrategy::Nearest);
             self.toast(tf!("已将第 {} 行移到第 {} 行", "Moved row {} to {}", rd.from + 1, to + 1), cx);
+        }
+        cx.notify();
+    }
+
+    // ---- 表头拖动排序 ------------------------------------------------
+
+    /// 拖动表头：超过阈值后进入拖动，按鼠标位置算插入点；靠近左右边缘时自动横向滚动。
+    fn on_col_drag_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(mut cd) = self.col_drag else {
+            return;
+        };
+        let x = ev.position.x.as_f32();
+        if !cd.active {
+            if (x - cd.start_x).abs() < 5.0 {
+                return;
+            }
+            cd.active = true;
+        }
+        let (_, _, _, _, max_x, _) = self.scroll_metrics();
+        let num_w = self.num_w();
+        let scale = self.scale();
+        let Some(tab) = self.tabs.iter().find(|t| t.id == cd.tab) else {
+            return;
+        };
+        let Some(vp) = tab.viewport.get() else {
+            return;
+        };
+        let left = vp.origin.x.as_f32() + num_w;
+        let right = vp.origin.x.as_f32() + vp.size.width.as_f32() - SB_W;
+        let base = tab.scroll.0.borrow().base_handle.clone();
+        let mut off = base.offset();
+        let step = if x > right - 40.0 { -24.0 } else if x < left + 40.0 { 24.0 } else { 0.0 };
+        if step != 0.0 {
+            let nx = (off.x.as_f32() + step).clamp(-max_x, 0.0);
+            off = point(px(nx), off.y);
+            base.set_offset(off);
+        }
+        let vis = tab.doc.visible_cols();
+        let cx_content = x - left - off.x.as_f32();
+        let mut acc = 0.0;
+        let mut g = vis.len();
+        for (i, c) in vis.iter().enumerate() {
+            let w = tab.doc.base_width(*c) * scale;
+            if cx_content < acc + w / 2.0 {
+                g = i;
+                break;
+            }
+            acc += w;
+        }
+        cd.target = g;
+        self.col_drag = Some(cd);
+        cx.notify();
+    }
+
+    /// 松开鼠标：把列移到插入点（一步撤销）。
+    fn finish_col_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(cd) = self.col_drag.take() else {
+            return;
+        };
+        if !cd.active {
+            return;
+        }
+        self.col_drag_end = Some(std::time::Instant::now());
+        self.commit_panel(cx);
+        self.editing = None;
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == cd.tab) else {
+            return;
+        };
+        let vis = tab.doc.visible_cols();
+        let g = cd.target.min(vis.len());
+        // 插回原位：不移动
+        if vis.get(g) == Some(&cd.col) || (g > 0 && vis[g - 1] == cd.col) {
+            cx.notify();
+            return;
+        }
+        let all = tab.doc.all_cols();
+        let Some(from) = all.iter().position(|c| *c == cd.col) else {
+            return;
+        };
+        let rest: Vec<usize> = all.iter().copied().filter(|c| *c != cd.col).collect();
+        let to = if g < vis.len() {
+            rest.iter().position(|c| *c == vis[g]).unwrap_or(rest.len())
+        } else {
+            rest.iter().position(|c| Some(c) == vis.last()).map(|i| i + 1).unwrap_or(rest.len())
+        };
+        let label = tab.doc.label(cd.col);
+        if tab.doc.move_col(from, to) {
+            tab.doc.save_ms = None;
+            let new_pos = tab.doc.visible_cols().iter().position(|c| *c == cd.col).unwrap_or(0);
+            self.toast(tf!("已将列「{label}」移到第 {} 列", "Moved column \"{label}\" to position {}", new_pos + 1), cx);
         }
         cx.notify();
     }
@@ -2363,6 +2448,13 @@ impl Render for CsvViewer {
                     }
                     this.row_drag = None;
                 }
+                if this.col_drag.is_some() {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        this.on_col_drag_move(ev, cx);
+                        return;
+                    }
+                    this.col_drag = None;
+                }
                 if let Some(mode) = this.drag_sel {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         this.on_drag_select(mode, ev, cx);
@@ -2401,6 +2493,10 @@ impl Render for CsvViewer {
                     this.finish_row_drag(cx);
                     dirty = true;
                 }
+                if this.col_drag.is_some() {
+                    this.finish_col_drag(cx);
+                    dirty = true;
+                }
                 if this.sb_drag.take().is_some() {
                     dirty = true;
                 }
@@ -2419,6 +2515,10 @@ impl Render for CsvViewer {
                 let mut dirty = false;
                 if this.row_drag.is_some() {
                     this.finish_row_drag(cx);
+                    dirty = true;
+                }
+                if this.col_drag.is_some() {
+                    this.finish_col_drag(cx);
                     dirty = true;
                 }
                 if this.sb_drag.take().is_some() {
@@ -2679,7 +2779,7 @@ impl CsvViewer {
             let pw = match popup {
                 Popup::Columns => 230.0,
                 Popup::Tabs => 300.0,
-                Popup::Head(_) => 240.0,
+                Popup::Head(_) => 280.0,
                 Popup::Row(_) => 280.0,
                 _ => POPUP_W,
             };
@@ -3099,6 +3199,10 @@ impl CsvViewer {
         let labels: Vec<String> = cols.iter().map(|c| tab.doc.label(*c)).collect();
         let sorted_col = tab.doc.sort_col;
         let sort_desc = tab.doc.sort_desc;
+        let col_drag = self.col_drag.filter(|d| d.active && d.tab == tab_id);
+        let col_dragging = col_drag.map(|d| d.col);
+        // 拖动表头时的插入指示线位置（相对表格左边）
+        let col_drop_x = col_drag.map(|d| num_w + h_off + widths[..d.target.min(widths.len())].iter().sum::<f32>());
 
         // ---- 表头 ----
         let mut header_cells = div()
@@ -3130,8 +3234,22 @@ impl CsvViewer {
                     .cursor_pointer()
                     .when(matches!(sel_area, Some((_, _, p0, p1)) if i >= p0 && i <= p1), |d| d.bg(p.sel_head).text_color(p.accent))
                     .hover(move |s| s.bg(p.hover))
+                    .when(col_dragging == Some(col), |d| d.bg(p.tint).text_color(p.accent).cursor(CursorStyle::ClosedHand))
+                    // 按住表头左右拖动排序（松手时若没拖动则照常弹出列菜单）
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _w, _cx| {
+                            this.col_drag = Some(ColDrag { tab: tab_id, col, start_x: ev.position.x.as_f32(), target: 0, active: false });
+                        }),
+                    )
                     .on_click(cx.listener(move |this, ev: &ClickEvent, w, cx| {
+                        let just_dragged = this.col_drag.is_some_and(|d| d.active)
+                            || this.col_drag_end.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(400));
+                        if just_dragged {
+                            return;
+                        }
                         let pos = ev.position();
+                        this.reset_count_inputs(cx);
                         this.toggle_popup(Popup::Head(col), pos.x.as_f32() - 24.0, pos.y.as_f32() + 8.0, false, w, cx);
                     }))
                     .child(
@@ -3424,6 +3542,9 @@ impl CsvViewer {
                     )
                     .child(self.render_scrollbars(&p, cx)),
             )
+            .when_some(col_drop_x, |d, x| {
+                d.child(div().absolute().top_0().bottom_0().left(px(x - 1.5)).w(px(3.)).rounded(px(2.)).bg(p.accent))
+            })
             .when(n_rows == 0 && is_filtered, |d| {
                 d.child(
                     div()
@@ -3458,8 +3579,9 @@ impl CsvViewer {
         let tab_id = tab.id;
         // 鼠标事件的 y 是窗口坐标，换算成相对行号列顶部的偏移
         let top = tab.viewport.get().map(|b| b.origin.y.as_f32()).unwrap_or(0.0);
+        // 内容坐标 = 视口内 y - 滚动偏移（oy ≤ 0）。用 f64：几千万行时 oy 达 1e9，f32 只能精确到 64~128px
         let row_at = move |y: f32| -> Option<usize> {
-            let i = ((y - top + oy) / row_h).floor();
+            let i = (((y - top) as f64 - oy as f64) / row_h as f64).floor();
             (i >= 0.0).then_some(i as usize).filter(|&i| i < n)
         };
         let dragging = self.row_drag.filter(|rd| rd.active && rd.tab == tab_id);
@@ -3489,7 +3611,7 @@ impl CsvViewer {
                     if ev.modifiers.shift {
                         this.select_rows(ix, true, cx);
                     } else {
-                        this.select_row_data(ix, cx);
+                        this.select_rows(ix, false, cx);
                         this.row_drag = Some(RowDrag { tab: tab_id, from: ix, start_y: y, target: ix, active: false });
                     }
                     this.focus_root(w, cx);
@@ -3508,7 +3630,7 @@ impl CsvViewer {
         // 拖动排序的插入指示线
         let mut wrap = div().absolute().top_0().left_0().w(px(num_w)).h(px(vh.max(0.0)));
         if let Some(rd) = dragging {
-            let y = oy + rd.target as f32 * row_h;
+            let y = (oy as f64 + rd.target as f64 * row_h as f64) as f32;
             wrap = wrap.child(
                 div()
                     .absolute()
@@ -4290,7 +4412,7 @@ impl CsvViewer {
                     }));
             }
             Popup::Head(col) => {
-                width = 240.0;
+                width = 280.0;
                 let tab = self.active_tab();
                 let sorted = tab.map(|t| t.doc.sort_col == Some(col)).unwrap_or(false);
                 let can_hide = tab.map(|t| t.doc.visible_cols().len() > 1).unwrap_or(false);
@@ -4323,11 +4445,11 @@ impl CsvViewer {
                         cx.notify();
                     }))
                     .child(div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(p.line))
-                    .child(self.menu_item(p, t("在左侧插入列", "Insert Column Left"), None, editable, cx, move |this, _w, cx| {
-                        this.insert_col_relative(col, true, cx)
+                    .child(self.count_item(p, "col-insert-left", t("在左侧插入", "Insert Left"), t("列", "cols"), 0, editable, cx, move |this, n, cx| {
+                        this.insert_col_relative(col, true, n, cx)
                     }))
-                    .child(self.menu_item(p, t("在右侧插入列", "Insert Column Right"), None, editable, cx, move |this, _w, cx| {
-                        this.insert_col_relative(col, false, cx)
+                    .child(self.count_item(p, "col-insert-right", t("在右侧插入", "Insert Right"), t("列", "cols"), 1, editable, cx, move |this, n, cx| {
+                        this.insert_col_relative(col, false, n, cx)
                     }))
                     .child(self.menu_item(p, t("删除此列", "Delete Column"), None, editable && can_hide, cx, move |this, _w, cx| {
                         this.delete_col_at(col, cx)
@@ -4346,57 +4468,13 @@ impl CsvViewer {
                 let editable = tab.map(|t| !t.saving && t.loading.is_none()).unwrap_or(false);
                 let hidden_rows = tab.map(|t| t.doc.hidden_rows.len()).unwrap_or(0);
                 let divider = || div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(p.line);
-                // 数量框：点击只聚焦输入，不触发插入（阻止事件冒泡到整行按钮）
-                let count_box = |k: usize, input: Entity<TextInput>| {
-                    div()
-                        .id(SharedString::from(format!("row-count-{k}")))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
-                        .on_click(|_, _w, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .w(px(52.))
-                                .h(px(28.))
-                                .px(px(8.))
-                                .flex()
-                                .items_center()
-                                .rounded(px(5.))
-                                .bg(p.bg)
-                                .border_1()
-                                .border_color(p.border)
-                                .cursor(CursorStyle::IBeam)
-                                .child(input),
-                        )
-                        .child(div().text_size(px(13.)).text_color(p.text).child(t("行", "rows")))
-                };
-                let inputs = self.row_count_inputs.clone();
-                let insert_item = |id: &'static str, label: &str, k: usize, cx: &mut Context<Self>| {
-                    let mut d = btn_base(p, false)
-                        .id(id)
-                        .w_full()
-                        .justify_between()
-                        .font_weight(FontWeight::NORMAL)
-                        .child(div().child(label.to_string()))
-                        .child(count_box(k, inputs[k].clone()));
-                    if editable {
-                        d = d.on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| {
-                            cx.stop_propagation();
-                            this.popup = None;
-                            let n = this.row_count(k, cx);
-                            this.insert_rows_relative(k == 0, n, cx);
-                            this.pending_focus = true;
-                            cx.notify();
-                        }));
-                    } else {
-                        d = d.opacity(0.36).cursor(CursorStyle::Arrow);
-                    }
-                    d
-                };
                 items = items
-                    .child(insert_item("row-insert-above", t("在上方插入", "Insert Above"), 0, cx))
-                    .child(insert_item("row-insert-below", t("在下方插入", "Insert Below"), 1, cx))
+                    .child(self.count_item(p, "row-insert-above", t("在上方插入", "Insert Above"), t("行", "rows"), 0, editable, cx, |this, n, cx| {
+                        this.insert_rows_relative(true, n, cx)
+                    }))
+                    .child(self.count_item(p, "row-insert-below", t("在下方插入", "Insert Below"), t("行", "rows"), 1, editable, cx, |this, n, cx| {
+                        this.insert_rows_relative(false, n, cx)
+                    }))
                     .child(divider())
                     .child(self.menu_item(
                         p,
@@ -4475,6 +4553,72 @@ impl CsvViewer {
             )
     }
 
+    /// 带数量输入框的菜单项（插入 N 行 / N 列）。点数量框只聚焦输入；点文字或在框里按 Enter 执行。
+    #[allow(clippy::too_many_arguments)]
+    fn count_item(
+        &self,
+        p: &Palette,
+        id: &'static str,
+        label: &str,
+        unit: &str,
+        k: usize,
+        enabled: bool,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Self, usize, &mut Context<Self>) + 'static,
+    ) -> impl IntoElement {
+        let p = *p;
+        let input = self.row_count_inputs[k].clone();
+        let count_box = div()
+            .id(SharedString::from(format!("{id}-count")))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            // 阻止冒泡到整行按钮，避免点输入框就触发插入
+            .on_mouse_down(MouseButton::Left, |_, _w, cx| cx.stop_propagation())
+            .on_click(|_, _w, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w(px(52.))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .bg(p.bg)
+                    .border_1()
+                    .border_color(p.border)
+                    .cursor(CursorStyle::IBeam)
+                    .child(input),
+            )
+            .child(div().text_size(px(13.)).text_color(p.text).child(unit.to_string()));
+        let mut d = btn_base(&p, false)
+            .id(id)
+            .w_full()
+            .justify_between()
+            .font_weight(FontWeight::NORMAL)
+            .child(div().child(label.to_string()))
+            .child(count_box);
+        if enabled {
+            d = d.on_click(cx.listener(move |this, _ev: &ClickEvent, _w, cx| {
+                cx.stop_propagation();
+                this.popup = None;
+                let n = this.row_count(k, cx);
+                f(this, n, cx);
+                this.pending_focus = true;
+                cx.notify();
+            }));
+        } else {
+            d = d.opacity(0.36).cursor(CursorStyle::Arrow);
+        }
+        d
+    }
+
+    fn reset_count_inputs(&mut self, cx: &mut Context<Self>) {
+        for input in self.row_count_inputs.clone() {
+            input.update(cx, |i, cx| i.set_text("1", cx));
+        }
+    }
+
     fn menu_item(
         &self,
         p: &Palette,
@@ -4505,7 +4649,7 @@ impl CsvViewer {
     }
 
     /// 在指定列的左侧或右侧插入一列（结构修改，可撤销）。
-    fn insert_col_relative(&mut self, col: usize, left: bool, cx: &mut Context<Self>) {
+    fn insert_col_relative(&mut self, col: usize, left: bool, n: usize, cx: &mut Context<Self>) {
         self.commit_panel(cx);
         self.editing = None;
         let Some(tab) = self.active_tab() else {
@@ -4515,15 +4659,24 @@ impl CsvViewer {
             return;
         };
         let at = if left { pos } else { pos + 1 };
-        let n = {
+        {
             let tab = self.active_tab_mut().unwrap();
-            let n = tab.doc.data.layout.added_cols + 1;
-            tab.doc.insert_col(at, tf!("新列 {n}", "New Column {n}"));
+            // 新列名「新列 k」：跳过表里已有的名字（保存后编号会重新开始，不能只按新增次数编号）
+            let used: std::collections::HashSet<String> = tab.doc.all_cols().iter().map(|c| tab.doc.label(*c)).collect();
+            let mut k = 0usize;
+            let headers = (0..n)
+                .map(|_| loop {
+                    k += 1;
+                    let name = tf!("新列 {}", "New Column {}", k);
+                    if !used.contains(&name) {
+                        break name;
+                    }
+                })
+                .collect();
+            tab.doc.insert_cols(at, headers);
             tab.doc.save_ms = None;
-            n
-        };
-        let _ = n;
-        self.toast(t("已插入 1 列", "Inserted 1 column"), cx);
+        }
+        self.toast(tf!("已插入 {n} 列", "Inserted {n} column(s)"), cx);
         cx.notify();
     }
 
@@ -4617,7 +4770,7 @@ impl CsvViewer {
 
         match dialog {
             Dialog::Shortcuts => {
-                let shortcuts: [(&str, &str); 18] = [
+                let shortcuts: [(&str, &str); 19] = [
                     (t("打开文件", "Open File"), "O"),
                     (t("保存", "Save"), "S"),
                     (t("另存为", "Save As"), "Shift + S"),
@@ -4633,8 +4786,9 @@ impl CsvViewer {
                     (t("清空选区内容", "Clear selection"), "Delete"),
                     (t("移动选中", "Move selection"), t("方向键", "Arrow keys")),
                     (t("编辑选中单元格", "Edit selected cell"), "Enter"),
-                    (t("点行号：选中该行有数据的列", "Click a row number: select its filled cells"), t("单击", "Click")),
+                    (t("选中整行", "Select row"), t("单击行号", "Click row number")),
                     (t("调整行顺序", "Reorder rows"), t("拖动行号", "Drag row number")),
+                    (t("调整列顺序", "Reorder columns"), t("拖动列标题", "Drag column header")),
                     (t("关闭弹层 / 取消选中", "Close popup / deselect"), "Esc"),
                 ];
                 for (name, key) in shortcuts {

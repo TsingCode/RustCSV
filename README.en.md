@@ -94,7 +94,7 @@ To compare for yourself, download the sample used in the last row above (entirel
 - **Multi-select with stats**: drag, Shift+click, whole rows / columns / select all; the status bar shows count, sum, average, min and max live.
 - **Copy & paste that just works**: copied ranges paste straight into Excel, Google Sheets, WPS and others as a table; you can also copy with headers or as a Markdown table.
 - **Context menu**: copy, paste, clear, filter by the current value, sort by column, select row / column, hide column.
-- **Insert, delete and reorder rows / columns**: click a row number to select that row's filled cells; drag a row number up or down to reorder; right-click a row number to insert N rows above / below, delete or hide rows; the column header menu inserts a column left / right or deletes it. Everything is undoable and you're prompted to save.
+- **Insert, delete and reorder rows / columns**: click a row number to select the row; drag a row number up / down or a column header left / right to reorder; right-click a row number to insert N rows above / below, delete or hide rows; the column header menu inserts N columns left / right or deletes the column. Everything is undoable and you're prompted to save.
 - **About dialog**: "Help → About RustCSV" has buttons for the GitHub repository and Download Latest, opened in your default browser.
 - **Friendly with long text**: multi-line cells show an "N lines" badge; the resizable preview panel shows the full content, and in Edit mode you edit right there.
 
@@ -119,8 +119,8 @@ To compare for yourself, download the sample used in the last row above (entirel
 | Save As                                               | `Ctrl+Shift+S`                                                            |
 | Edit mode                                             | `Ctrl+E`                                                                  |
 | Undo / Redo                                           | `Ctrl+Z` / `Ctrl+Shift+Z` (or `Ctrl+Y`)                                   |
-| Multi-select                                          | Drag, `Shift`+click, `Shift`+arrows; click a row number to select its filled cells |
-| Reorder rows                                          | Drag a row number up or down                                              |
+| Multi-select                                          | Drag, `Shift`+click, `Shift`+arrows; click a row number to select the row |
+| Reorder rows / columns                                | Drag a row number up / down, or a column header left / right              |
 | Select all / Copy / Copy with headers / Paste / Clear | `Ctrl+A` / `Ctrl+C` / `Ctrl+Shift+C` / `Ctrl+V` / `Delete`                |
 | Move selection / Edit selected cell                   | Arrow keys / `Enter`                                                      |
 | Preview panel: new line / apply / revert              | `Enter` / `Ctrl+Enter` / `Esc`                                            |
